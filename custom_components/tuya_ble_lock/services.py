@@ -152,15 +152,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
         if not pin_code.isdigit() or len(pin_code) < 6:
             raise HomeAssistantError("PIN must be at least 6 digits")
 
+        if not isinstance(device_ids, list):
+            device_ids = [device_ids]
+        targets = [_get_coordinator(hass, device_id) for device_id in device_ids]
         store: CredentialStore = hass.data[DOMAIN]["credential_store"]
         member = store.get_member_by_name(member_name)
         if not member:
             member = await store.async_add_member(member_name)
 
-        if not isinstance(device_ids, list):
-            device_ids = [device_ids]
-        for device_id in device_ids:
-            mac, coordinator = _get_coordinator(hass, device_id)
+        for mac, coordinator in targets:
             dp_create = _get_service_dp(coordinator, "add_pin")
             if dp_create is None:
                 raise HomeAssistantError("add_pin service not supported by this device profile")
@@ -192,6 +192,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_add_fingerprint(call: ServiceCall) -> None:
         device_id = call.data["device_id"]
+        mac, coordinator = _get_coordinator(hass, device_id)
         member_name = _resolve_member_name(hass, call.data)
         admin = call.data.get("admin", False)
 
@@ -200,7 +201,6 @@ async def async_register_services(hass: HomeAssistant) -> None:
         if not member:
             member = await store.async_add_member(member_name)
 
-        mac, coordinator = _get_coordinator(hass, device_id)
         dp_create = _get_service_dp(coordinator, "add_fingerprint")
         if dp_create is None:
             raise HomeAssistantError("add_fingerprint service not supported by this device profile")
@@ -237,6 +237,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def handle_add_card(call: ServiceCall) -> None:
         device_id = call.data["device_id"]
+        mac, coordinator = _get_coordinator(hass, device_id)
         member_name = _resolve_member_name(hass, call.data)
         admin = call.data.get("admin", False)
 
@@ -245,7 +246,6 @@ async def async_register_services(hass: HomeAssistant) -> None:
         if not member:
             member = await store.async_add_member(member_name)
 
-        mac, coordinator = _get_coordinator(hass, device_id)
         dp_create = _get_service_dp(coordinator, "add_card")
         if dp_create is None:
             raise HomeAssistantError("add_card service not supported by this device profile")

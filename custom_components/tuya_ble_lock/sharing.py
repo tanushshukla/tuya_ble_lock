@@ -43,10 +43,15 @@ class SharingAdapter:
             return False
         return caps.allows('tuya', action)
 
-    def subscribe(self, on_report: Callable[[dict], None]) -> Callable[[], None]:
-        """Replace the listener; only verified observations may reach on_report."""
+    @callback
+    def close(self) -> None:
+        """Detach the current subscription, including any replacement."""
         if self._remove is not None:
             self._remove()
+
+    def subscribe(self, on_report: Callable[[dict], None]) -> Callable[[], None]:
+        """Replace the listener; only verified observations may reach on_report."""
+        self.close()
         if not self._capabilities().binding_matches:
             return lambda: None
 

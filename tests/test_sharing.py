@@ -84,6 +84,7 @@ def test_unload_detaches_listener(setup, hub_entry):
     for _ in range(2):
         assert asyncio.run(hub.async_setup_entry(hass, entry))
         assert not entry.runtime_data.sharing[MAC].available
+        entry.runtime_data.sharing[MAC].subscribe(pytest.fail)
         assert len(listeners(hass)) == 1
         assert asyncio.run(hub.async_unload_entry(hass, entry))
         while cleanup:

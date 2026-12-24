@@ -201,7 +201,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             adapter = sharing[mac] = SharingAdapter(hass, mac, dev_data, profile)
 
             on_report = getattr(coordinator, 'on_tuya_report', lambda report: None)
-            entry.async_on_unload(adapter.subscribe(on_report))
+            adapter.subscribe(on_report)
+            entry.async_on_unload(adapter.close)
 
         # Register bluetooth callback to keep BLE device reference fresh
         # This is critical for ESPHome BLE proxy support — the callback fires

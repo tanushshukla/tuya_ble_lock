@@ -1,0 +1,158 @@
+"""Offline single-dispatch tests with synthetic directional grants."""
+
+import asyncio
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.tuya_ble_lock.coordinator import TuyaBLELockCoordinator
+from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
+
+MAC = '02:00:00:00:00:01'
+
+
+class Route:
+    def __init__(self, name):
+        self.name = name
+        self.actions = []
+        self.grants = {'lock', 'unlock'}
+        self.authenticated = self.available = self.is_connected = True
+        self._capabilities = self
+        self.failure_stage = None
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self.result = True
+        self.set_dp_report_callback = Mock()
+        self.async_disconnect = AsyncMock()
+        self.async_connect_single_attempt = AsyncMock(return_value=False)
+        self._collect = AsyncMock(return_value=[])
+        self._dispatch_dp_reports = Mock()
+        self.async_send_dp_raw = AsyncMock()
+
+    @property
+    def calls(self):
+        return len(self.actions)
+
+    def allows(self, route, action):
+        return route == self.name and action in self.grants
+
+    def _allowed(self, action):
+        return self.allows('tuya', action)
+
+    async def async_control(self, action):
+        self.actions.append(action)
+        self.started.set()
+        await self.release.wait()
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def monitor(mac=MAC):
+    loop = asyncio.get_running_loop()
+    hass = NS(loop=loop, bus=Mock(), async_create_task=loop.create_task)
+    ble, cloud = Route('ble'), Route('tuya')
+    entry = NS(async_on_unload=Mock(), pref_disable_polling=True,
+               runtime_data=NS(sharing={mac: cloud}))
+    c = TuyaBLELockCoordinator(hass, entry, mac, 'fixture', {'product_id': '0w6ulw3t'},
+                               None, ble, _load_profile_sync('0w6ulw3t'))
+    return c, ble, cloud
+
+
+def test_cancel_after_handoff():
+    async def run():
+        c, ble, cloud = monitor()
+        ble.release.clear()
+        active = asyncio.create_task(c.dispatcher.async_request('unlock'))
+        await asyncio.wait_for(ble.started.wait(), 1)
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+        assert c.state['command_outcome'] == 'uncertain'
+        assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', [TimeoutError(), ConnectionError(), None, 1])
+def test_timeout_after_send(failure):
+    async def run():
+        c, ble, cloud = monitor()
+        ble.result = failure
+        assert await c.dispatcher.async_request('lock') == 'uncertain'
+        assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
+def test_cloud_preselected():
+    async def run():
+        c, ble, cloud = monitor()
+        ble.authenticated = False
+        await c.async_unlock()
+        assert (ble.calls, cloud.calls) == (0, 1)
+        assert cloud.actions == ['unlock']
+        cloud.available = False
+        with pytest.raises(HomeAssistantError):
+            await c.async_lock()
+        assert await c.dispatcher.async_request('toggle') == 'rejected'
+        assert (ble.calls, cloud.calls) == (0, 1)
+    asyncio.run(run())
+
+
+def test_busy_rejected():
+    async def run():
+        c, ble, cloud = monitor()
+        ble.release.clear()
+        active = asyncio.create_task(c.async_lock())
+        await asyncio.wait_for(ble.started.wait(), 1)
+        assert await asyncio.wait_for(c.dispatcher.async_request('unlock'), 1) == 'rejected'
+        shutdown = asyncio.create_task(c.async_shutdown())
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        ble.release.set()
+        await asyncio.gather(active, shutdown)
+        assert await c.dispatcher.async_request('unlock') == 'rejected'
+        assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
+def test_no_replay_after_restart():
+    async def run():
+        c, ble, cloud = monitor()
+        ble.result = TimeoutError()
+        assert await c.dispatcher.async_request('unlock') == 'uncertain'
+        await c.async_shutdown()
+        fresh, local, remote = monitor()
+        await fresh.async_one_shot_status()
+        assert fresh.state['command_outcome'] is None
+        assert (ble.calls, cloud.calls, local.calls, remote.calls) == (1, 0, 0, 0)
+    asyncio.run(run())
+
+
+def test_two_locks_isolated():
+    async def run():
+        c, ble, cloud = monitor()
+        other, local, remote = monitor('02:00:00:00:00:02')
+        ble.release.clear()
+        active = asyncio.create_task(c.async_lock())
+        await asyncio.wait_for(ble.started.wait(), 1)
+        await asyncio.wait_for(other.async_unlock(), 1)
+        ble.release.set()
+        await active
+        assert (ble.actions, local.actions) == (['lock'], ['unlock'])
+        assert cloud.calls == remote.calls == 0
+    asyncio.run(run())
+
+
+def test_refresh_never_commands():
+    async def run():
+        c, ble, cloud = monitor()
+        c._profile = {**c.profile, 'entities': {'battery_sensor': {
+            'trigger_dp': 1, 'trigger_payload': '00'}}}
+        await c.async_refresh()
+        ble.async_send_dp_raw.assert_not_awaited()
+        assert (ble.calls, cloud.calls) == (0, 0)
+        await c.async_shutdown()
+    asyncio.run(run())

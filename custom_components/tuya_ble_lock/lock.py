@@ -1,6 +1,6 @@
 """Lock platform for Tuya BLE lock.
 
-Tracks actual locked/unlocked state via DP reports (motor_state transitions)
+Legacy profiles track locked/unlocked state via DP reports (motor_state transitions)
 and passage mode sync (auto_lock DP).  State is persisted across restarts
 via RestoreEntity.
 
@@ -15,6 +15,7 @@ State machine:
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
@@ -37,10 +38,57 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = []
     for mac, coordinator in data.coordinators.items():
         if coordinator.profile.get('monitor_only'):
+            if (coordinator.profile.get('product_id') == '0w6ulw3t'
+                    and getattr(coordinator, 'dispatcher', None) is not None):
+                _register_when_ready(coordinator, entry, async_add_entities)
             continue
         entities.append(TuyaBLELock(coordinator, entry))
     if entities:
         async_add_entities(entities)
+
+
+def _register_when_ready(coordinator, entry, async_add_entities):
+    """Authentication can finish after platform setup."""
+    @callback
+    def detach():
+        nonlocal remove
+        if remove is not None:
+            remove()
+            remove = None
+
+    @callback
+    def check_routes():
+        if remove and all(coordinator.dispatcher.eligible(action) for action in ('lock', 'unlock')):
+            detach()
+            async_add_entities([B208Lock(coordinator, entry)])
+
+    remove = coordinator.async_add_listener(check_routes)
+    entry.async_on_unload(detach)
+    check_routes()
+
+
+class B208Lock(TuyaBLELockEntity, LockEntity):
+    """Only fresh mechanism evidence can establish the lock state."""
+
+    _attr_name = None
+
+    @property
+    def unique_id(self) -> str:
+        return f'{self._mac}_lock'
+
+    @property
+    def available(self) -> bool:
+        return any(self.coordinator.dispatcher.eligible(action) for action in ('lock', 'unlock'))
+
+    @property
+    def is_locked(self) -> bool | None:
+        return self.coordinator.evidence.locked(datetime.now(UTC))
+
+    async def async_lock(self, **kwargs) -> None:
+        await self.coordinator.async_lock()
+
+    async def async_unlock(self, **kwargs) -> None:
+        await self.coordinator.async_unlock()
 
 
 class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):

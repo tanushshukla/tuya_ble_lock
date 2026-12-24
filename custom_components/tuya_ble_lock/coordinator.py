@@ -13,9 +13,11 @@ from typing import Any
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .device_profiles import parse_dp_value
+from .dispatch import Dispatcher
 from .observations import CURRENT_FIELDS, Evidence, Observation
 
 _LOGGER = logging.getLogger(__name__)
@@ -78,6 +80,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._monitor = profile.get('monitor_only', False)
         self._expiry_timer: asyncio.TimerHandle | None = None
         if self._monitor:
+            self.dispatcher = Dispatcher(self)
             # No verified lifetime or decoder for physical B208APRO state.
             self.evidence = Evidence(mac)
             diagnostics = {
@@ -366,7 +369,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             trigger_dp = battery_cfg.get("trigger_dp")
             trigger_hex = battery_cfg.get("trigger_payload")
             try:
-                if trigger_dp and trigger_hex:
+                if trigger_dp and trigger_hex and not self._monitor:
                     trigger_payload = bytes.fromhex(trigger_hex)
                     await self._session.async_send_dp_raw(trigger_dp, trigger_payload)
                 # Collect any pushed DPs (triggered or auto-pushed after commands)
@@ -458,7 +461,16 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         lock_cfg = self._profile.get("entities", {}).get("lock", {})
         return lock_cfg.get("unlock_dp", 71)
 
+    async def _async_request_control(self, action: str) -> None:
+        outcome = await self.dispatcher.async_request(action)
+        if outcome == 'uncertain':
+            raise HomeAssistantError('Command outcome uncertain; verify the lock before acting again')
+        if outcome != 'accepted':
+            raise HomeAssistantError('Command rejected; check lock availability and permissions')
+
     async def async_lock(self) -> None:
+        if self._monitor:
+            return await self._async_request_control('lock')
         async with self._op_lock:
             await self._async_ensure_connected()
             unlock_dp = self._get_unlock_dp()
@@ -477,6 +489,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._reset_idle_timer()
 
     async def async_unlock(self) -> None:
+        if self._monitor:
+            return await self._async_request_control('unlock')
         async with self._op_lock:
             await self._async_ensure_connected()
             unlock_dp = self._get_unlock_dp()
@@ -496,7 +510,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     async def async_set_double_lock(self, enabled: bool) -> None:
         dl_cfg = self._profile.get("entities", {}).get("double_lock_switch")
-        if not dl_cfg:
+        if self._monitor or not dl_cfg:
             _LOGGER.warning("Double lock not supported by this device profile")
             return
         dp = dl_cfg["dp"]
@@ -510,7 +524,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     async def async_set_volume(self, volume: int) -> None:
         vol_cfg = self._profile.get("entities", {}).get("volume_select")
-        if not vol_cfg:
+        if self._monitor or not vol_cfg:
             _LOGGER.warning("Volume control not supported by this device profile")
             return
         dp = vol_cfg["dp"]
@@ -529,7 +543,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         passage_on=False → auto_lock=True  → lock auto-locks normally
         """
         pm_cfg = self._profile.get("entities", {}).get("passage_mode_switch")
-        if not pm_cfg:
+        if self._monitor or not pm_cfg:
             _LOGGER.warning("Passage mode not supported by this device profile")
             return
         dp = pm_cfg["dp"]
@@ -544,7 +558,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     async def async_set_auto_lock_time(self, seconds: int) -> None:
         alt_cfg = self._profile.get("entities", {}).get("auto_lock_time_number")
-        if not alt_cfg:
+        if self._monitor or not alt_cfg:
             _LOGGER.warning("Auto-lock time not supported by this device profile")
             return
         dp = alt_cfg["dp"]
