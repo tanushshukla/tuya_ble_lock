@@ -26,6 +26,7 @@ from .credential_store import CredentialStore
 from .device_store import DeviceStore
 from .device_profiles import async_load_profile
 from .models import TuyaBLELockData
+from .sharing import SharingAdapter
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -163,6 +164,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .coordinator import TuyaBLELockCoordinator
 
     coordinators: dict[str, TuyaBLELockCoordinator] = {}
+    sharing: dict[str, SharingAdapter] = {}
     profiles: dict[str, dict] = {}
 
     for mac, dev_data in device_store.devices.items():
@@ -194,6 +196,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, entry, mac, device_name, dev_data, ble_device, session, profile,
         )
         coordinators[mac] = coordinator
+
+        if product_id == '0w6ulw3t' and dev_data.get('tuya_entry_id'):
+            adapter = sharing[mac] = SharingAdapter(hass, mac, dev_data, profile)
+
+            on_report = getattr(coordinator, 'on_tuya_report', lambda report: None)
+            entry.async_on_unload(adapter.subscribe(on_report))
 
         # Register bluetooth callback to keep BLE device reference fresh
         # This is critical for ESPHome BLE proxy support — the callback fires
@@ -236,6 +244,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_store=device_store,
         credential_store=credential_store,
         coordinators=coordinators,
+        sharing=sharing,
         platforms=platforms,
     )
     entry.runtime_data = runtime_data

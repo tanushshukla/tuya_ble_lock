@@ -75,7 +75,7 @@ def from_sharing(entries, device_id):
         return None
     matches = []
     for entry in entries:
-        state = getattr(entry, 'state', 'loaded')
+        state = getattr(entry, 'state', None if hasattr(entry, 'entry_id') else 'loaded')
         if getattr(state, 'value', state) != 'loaded':
             continue
         manager = getattr(getattr(entry, 'runtime_data', None), 'manager', None)

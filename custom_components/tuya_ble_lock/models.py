@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from .coordinator import TuyaBLELockCoordinator
     from .credential_store import CredentialStore
     from .device_store import DeviceStore
+    from .sharing import SharingAdapter
 
 
 @dataclass
@@ -19,6 +20,7 @@ class TuyaBLELockData:
     credential_store: CredentialStore
     coordinators: dict[str, TuyaBLELockCoordinator] = field(default_factory=dict)
     platforms: list = field(default_factory=list)
+    sharing: dict[str, SharingAdapter] = field(default_factory=dict)
 
 
 @dataclass

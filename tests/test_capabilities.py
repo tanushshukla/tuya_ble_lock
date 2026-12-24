@@ -32,9 +32,13 @@ def snapshot(saved, entries):
 
 
 def test_duplicate_account_requires_selection():
-    entries = [account(), account('second')]
+    entries = [account(), account('second', uuid='v'*16, local_key='x'*16)]
     assert resolve_target(entries, '', shared_id) is None
     assert resolve_target(entries, 'second', shared_id)['tuya_entry_id'] == 'second'
+    saved = monitor_record(entries, shared_id, MAC, MAC, {}, entry_id='second')
+    assert saved['uuid'] == 'v'*16 and saved['login_key'] == b'xxxxxx'.hex()
+    assert snapshot(saved, entries).binding_matches
+    assert not snapshot(saved | {'tuya_entry_id': 'first'}, entries).binding_matches
     assert resolve_target([account(), account()], 'first', shared_id) is None
     assert monitor_record(entries, shared_id, MAC, MAC, {}) is None
 
@@ -51,6 +55,9 @@ def test_duplicate_address():
 
 
 def test_missing_runtime_and_unloaded_entries():
+    missing = account()
+    del missing.state
+    assert resolve_target([missing], 'first', shared_id) is None
     for entry in (NS(entry_id='first'), account()):
         entry.state = 'not_loaded'
         assert resolve_target([entry, account('other')], 'first', shared_id) is None

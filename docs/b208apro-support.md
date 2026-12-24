@@ -50,6 +50,23 @@ Offline simulations verify these checks against the beta framing only.
 neither a model-specific control permission nor physical lock state.
 `async_control` returns false without transmitting for every action.
 
+## Official Tuya updates
+
+For a matching loaded binding at hub setup, the adapter subscribes through
+Home Assistant's dispatcher to the same per-device update signal as the
+official Tuya entities. Hub unload removes the listener. An update or route
+check revalidates the selected account and device; loss of the binding detaches
+the listener. If Tuya was absent or the binding was lost, a hub reload is
+needed to subscribe again after resolving the issue. BLE remains independent.
+
+In Core 2026.12.3 `tuya/coordinator.py` sends changed property names and
+optional DP timestamps on `TUYA_HA_SIGNAL_UPDATE_ENTITY` suffixed by device ID.
+It provides neither the originating account nor the corresponding values.
+Two accounts can share that signal. Use it only to recheck the binding.
+The adapter forwards no observations, reports no cloud availability and sends
+no commands. The generic SDK command path lacks a verified single-dispatch,
+retry and acceptance contract for this lock.
+
 ## Route evidence
 
 | Route and operation | Required evidence and values | Acknowledgement and freshness | Decision |
