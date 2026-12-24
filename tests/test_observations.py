@@ -119,6 +119,23 @@ def monitor():
     return coordinator, session, entry
 
 
+def test_ordered_ble_batch_keeps_last_valid_sample_per_field():
+    async def run():
+        c, session, _ = monitor()
+        session.authenticated = session.is_connected = True
+        callback = session.set_dp_report_callback.call_args.args[0]
+        callback([
+            {'id': 47, 'raw': b'\x00'}, {'id': 8, 'raw': b'\x32'},
+            {'id': 47, 'raw': b'\x01'}, {'id': 8, 'raw': b'\x00'},
+            {'id': 47, 'raw': b'\x02'}, {'id': 8, 'raw': b'\xff'},
+        ])
+        assert c.state['motor_report'] == 1
+        assert c.state['battery_percent'] == 0
+        assert c.evidence.locked(datetime.now(UTC)) is None
+        await c.async_shutdown()
+    asyncio.run(run())
+
+
 def test_diagnostics_and_redaction(caplog):
     async def run():
         c, session, entry = monitor()

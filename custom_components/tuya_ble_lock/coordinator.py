@@ -171,13 +171,19 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             if self._stopping or not self._session.authenticated:
                 return
             received = datetime.now(UTC)
+            # Frames within one callback are ordered but share a receipt time.
+            latest: dict[str, int] = {}
             for dp in dps:
                 key = {8: 'battery_percent', 47: 'motor_report'}.get(dp.get('id'))
                 raw = dp.get('raw')
                 if key and isinstance(raw, bytes):
-                    self._accept_observation(Observation(
-                        self._mac, 'ble', key, parse_dp_value(raw, key), None, received,
-                    ))
+                    value = parse_dp_value(raw, key)
+                    if value is not None:
+                        latest[key] = value
+            for key, value in latest.items():
+                self._accept_observation(Observation(
+                    self._mac, 'ble', key, value, None, received,
+                ))
             return
         _LOGGER.debug("Processing %d DPs", len(dps))
         state_map = self._profile.get("state_map", {})
