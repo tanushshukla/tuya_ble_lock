@@ -76,6 +76,46 @@ retry and acceptance contract for this lock.
 | Tuya read | Loaded selected entry and accessible matching device metadata permit setup lookup. No confirmed B208APRO status semantics or reporting path. | SDK cache and online flag cannot establish observation time or freshness. | Identity lookup only; no state route. |
 | Tuya lock / unlock | Requires current account and device, reachable lock, remote control enabled and permission for each direction. No supported directional operation or values established through HA sharing. | No verified model-specific acceptance result, authoritative readback or freshness limit. | Both disabled, even with a populated function schema. |
 
+## Offline upgrade and rollback
+
+**Hold migration and control releases.** The manifest stays at `0.2.0b1`.
+Neither BLE nor official Tuya qualifies for lock or unlock. The native lock
+entity remains absent. The refresh button requests monitoring only.
+
+Separate Home Assistant Core 2026.12.3 processes loaded local Git archives of
+the beta monitoring source (`5c9fdd6`) and candidate (`bb2b89c`) against the
+same disposable configuration. No local tag was available to verify the beta
+archive against a published release. HACS was absent; its download, install,
+upgrade and rollback paths remain untested.
+
+| Source and configuration | Registry entries | Active entities |
+| --- | ---: | ---: |
+| Beta with synthetic version 2 hub and version 1 device store | 3 | 3 |
+| Candidate using the beta configuration | 11 | 11 |
+| Beta using the candidate configuration | 11 | 3 |
+| Beta using the restored pre-upgrade backup | 3 | 3 |
+
+Battery, raw motor report and refresh retained their entity IDs, registry IDs,
+device association and hub entry across setup and reload. Code rollback alone
+left eight inactive diagnostic entries. Restoring the matching backup removed
+them. Core warned that `via_device` support ends in 2027.8.0.
+
+With mocked Bluetooth discovery returning no device and no Tuya entry, startup,
+reload and unload produced no observed transport writes. Unload removed the
+Bluetooth callback. Candidate tests checked diagnostic states and attributes
+for synthetic identifiers and key material, and rejected both directions with
+legacy records and a missing selected account. This provides no evidence of
+live authentication, permissions, radio behavior or physical state.
+
+Before any supervised trial, require product documentation for each direction
+and verify identity, authentication, permission and single dispatch for the
+proposed route. Never use a test override on hardware. Back up the installation
+including private storage and obtain separate owner approval for deployment,
+each restart and each physical operation. Test one direction at a time on the
+first lock, compare fresh authoritative reports with owner observation and
+verify Smart Life still works. Stop on ambiguity. Keep unverified routes
+disabled and require a backed-up HACS upgrade and rollback before migration.
+
 ## Sources and limits
 
 - [Tuya remote lock/unlock guide](https://developer.tuya.com/en/miniapp/solution-ai/ability/doorlock-solution/sdk-guide/remote.md)
