@@ -27,6 +27,29 @@ bindings require owner confirmation before any future write. No account is
 chosen automatically. Reauthentication can replace account data under the same
 entry ID; a matching entry alone cannot prove continuing user permission.
 
+## Bound BLE reconnect
+
+Tuya's [Device Pairing](https://developer.tuya.com/en/docs/iot-device-dev/bluetooth_software_map_bt_bonding?id=Kcmeabmo402en)
+and [Bluetooth lock reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
+require a prior binding and a key exchange before secure communication. A link
+or notification subscription alone is insufficient. These sources do not
+confirm the B208APRO wire format, reply timing or directional operations.
+
+The monitor retains the beta exchange with stored credentials. It checks the
+selected address, FD50 service and characteristic properties, then requests
+device information under the login context. Only a matching bound reply permits
+session reauthentication. Both replies must be complete and match the current
+request, command and security context. The monitor accepts only a single zero
+status byte for reconnect. Each exchange has a six-second local deadline.
+Unexpected or interleaved replies can therefore fail closed. There is no
+activation fallback. Failure or disconnect clears temporary session data;
+callbacks from an earlier connection are ignored.
+
+Offline simulations verify these checks against the beta framing only.
+`authenticated` indicates a live acknowledged monitor session. It establishes
+neither a model-specific control permission nor physical lock state.
+`async_control` returns false without transmitting for every action.
+
 ## Route evidence
 
 | Route and operation | Required evidence and values | Acknowledgement and freshness | Decision |

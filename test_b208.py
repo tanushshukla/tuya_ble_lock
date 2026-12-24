@@ -32,69 +32,6 @@ class B208Tests(unittest.TestCase):
         asyncio.run(setup(None, entry, added.extend))
         self.assertEqual(added, [])
 
-    def test_reconnect_sequence(self):
-        import struct
-        from unittest.mock import AsyncMock, Mock
-
-        scope = dict(CMD_PAIR=1, SEC_SESSION_KEY=5)
-        run = load_function(
-            "ble_session.py",
-            "_reconnect_once",
-            **scope,
-            confirmed_reconnect=load_function(
-                "ble_session.py", "confirmed_reconnect", **scope
-            ),
-            struct=struct,
-            _LOGGER=Mock(),
-            WRITE_UUID="w",
-            NOTIFY_UUID="n",
-            CMD_DEVICE_INFO=0,
-            SEC_LOGIN_KEY=4,
-            BleakClientWithServiceCache=object,
-            establish_connection=AsyncMock(
-                return_value=Mock(is_connected=True, start_notify=AsyncMock())
-            ),
-        )
-        for ack, expected in [(8, True), (7, False)]:
-            session = SimpleNamespace(
-                _keys={},
-                _ble_device=object(),
-                _device_uuid="u" * 16,
-                _login_key=b"k" * 6,
-                _virtual_id=b"v" * 22,
-                _on_disconnect=None,
-                _on_notify=None,
-                _notif_buf=[],
-                _resolve_gatt_uuids=lambda: ("w", "n"),
-                async_disconnect=AsyncMock(),
-                _send_encrypted=AsyncMock(side_effect=[7, 8]),
-                _derive_session=Mock(),
-                _dispatch_dp_reports=Mock(),
-                _monitor_reply=AsyncMock(
-                    side_effect=[
-                        [
-                            dict(
-                                cmd=0,
-                                ack_sn=7,
-                                sec_flag=4,
-                                data=bytes(5) + b"\x01" + bytes(6),
-                            )
-                        ],
-                        [dict(cmd=1, ack_sn=ack, sec_flag=5, data=b"\0")],
-                    ]
-                ),
-            )
-            self.assertEqual(asyncio.run(run(session)), expected)
-            self.assertEqual(session.is_connected, expected)
-            self.assertEqual(session._dispatch_dp_reports.called, expected)
-
-    def test_late_advertisement_starts_once(self):
-        update = load_function("ble_session.py", "set_ble_device")
-        session = SimpleNamespace(_ble_device=None)
-        self.assertTrue(update(session, "first"))
-        self.assertFalse(update(session, "second"))
-        self.assertEqual(session._ble_device, "second")
-
     def test_monitor_setup(self):
         from unittest.mock import AsyncMock, Mock
 
@@ -162,7 +99,7 @@ class B208Tests(unittest.TestCase):
         seen = []
         session = SimpleNamespace(
             _monitor_only=True,
-            is_connected=False,
+            authenticated=False,
             _dp_report_callback=seen.extend,
             _extract_dps_from_frame=lambda f: [dict(id=8, raw=b"1")],
         )
@@ -173,7 +110,7 @@ class B208Tests(unittest.TestCase):
         )
         dispatch(session, [dict(cmd=3, sec_flag=5)])
         self.assertEqual(seen, [])
-        session.is_connected = True
+        session.authenticated = True
         dispatch(session, [dict(cmd=3, sec_flag=0), dict(cmd=3, sec_flag=5)])
         self.assertEqual(len(seen), 1)
 
@@ -200,51 +137,6 @@ class B208Tests(unittest.TestCase):
         self.assertIsNone(build([entry], dev.id, mac, mac, {"other": record}))
         self.assertIsNone(build([entry], dev.id, mac, "other", {}))
         self.assertIsNone(build([entry], "unknown", mac, mac, {}))
-
-    def test_fd50_starts_before_idle_timeout(self):
-        from unittest.mock import AsyncMock, Mock
-
-        events = []
-
-        class Sent(Exception):
-            pass
-
-        async def send(cmd, data, flag):
-            events.append(("request", cmd, flag))
-            raise Sent
-
-        client = Mock(services=[], stop_notify=AsyncMock(), start_notify=AsyncMock())
-        clock = Mock(monotonic=lambda: len(events))
-        session = SimpleNamespace(
-            _keys={},
-            _ble_device=SimpleNamespace(address="test"),
-            async_disconnect=AsyncMock(),
-            _resolve_gatt_uuids=lambda: ("w", "n"),
-            _notif_buf=[],
-            _on_disconnect=None,
-            _on_notify=None,
-            _send_encrypted=send,
-        )
-        import struct
-
-        run = load_function(
-            "ble_session.py",
-            "_reconnect_once",
-            _LOGGER=Mock(),
-            struct=struct,
-            time=clock,
-            asyncio=Mock(sleep=AsyncMock(side_effect=lambda n: events.append(n))),
-            establish_connection=AsyncMock(return_value=client),
-            BleakClientWithServiceCache=object,
-            WRITE_UUID="w",
-            NOTIFY_UUID="n",
-            SEC_SESSION_KEY=5,
-            CMD_DEVICE_INFO=0,
-            SEC_LOGIN_KEY=4,
-        )
-        asyncio.run(run(session))
-        self.assertEqual(events[-1], ("request", 0, 4))
-        self.assertLess(sum(events[:-1]), 1)
 
     def test_reconnect_requires_session_ack(self):
         scope = {"CMD_PAIR": 1, "SEC_SESSION_KEY": 5}

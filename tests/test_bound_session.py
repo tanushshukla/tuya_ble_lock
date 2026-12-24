@@ -1,0 +1,209 @@
+"""Offline bound reconnect tests with real session, framing and profile imports."""
+import asyncio
+import hashlib
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from custom_components.tuya_ble_lock import ble_protocol as wire, ble_session as ble
+from custom_components.tuya_ble_lock.const import (
+    CMD_DEVICE_INFO, CMD_PAIR, NOTIFY_UUID, SEC_LOGIN_KEY, SEC_SESSION_KEY,
+    SERVICE_UUID, WRITE_UUID,
+)
+from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
+
+MAC = '02:00:00:00:00:01'
+LOGIN = b'k' * 6
+VIRTUAL = b'v' * 22
+UUID = 'u' * 16
+INFO = bytes(5) + b'\x01random'
+DEVICE = SimpleNamespace(address=MAC)
+
+
+def make_session(device=DEVICE):
+    record = dict(address=MAC, product_id='0w6ulw3t', uuid=UUID,
+                  login_key=LOGIN.hex(), virtual_id=VIRTUAL.hex())
+    return ble.TuyaBLELockSession(None, device, LOGIN, VIRTUAL, UUID, monitor_only=True,
+                                  address=MAC, record=record, profile=_load_profile_sync('0w6ulw3t'))
+
+
+class Transport:
+    address = MAC
+    is_connected = True
+    command_count = 0
+    info = INFO
+    status = b'\x00'
+    offset = 0
+    flag = SEC_SESSION_KEY
+    corrupt_length = False
+
+    def __init__(self):
+        self.services = self
+        self.requests = []
+        self.pending = []
+        self.keys = {SEC_LOGIN_KEY: hashlib.md5(LOGIN).digest(),
+                     SEC_SESSION_KEY: hashlib.md5(LOGIN + INFO[6:]).digest()}
+
+    async def connect(self, **kwargs):
+        self.dropped = kwargs['disconnected_callback']
+        self.is_connected = True
+        return self
+
+    def get_characteristic(self, uuid):
+        prop = {WRITE_UUID: 'write-without-response', NOTIFY_UUID: 'notify'}[uuid]
+        return SimpleNamespace(service_uuid=SERVICE_UUID, properties=[prop])
+
+    async def start_notify(self, uuid, callback):
+        self.notify = callback
+        self.started = asyncio.get_running_loop().time()
+
+    async def stop_notify(self, uuid):
+        pass
+
+    async def disconnect(self):
+        self.is_connected = False
+        self.dropped(self)
+
+    async def write_gatt_char(self, uuid, fragment, response):
+        if not self.requests:
+            self.delay = asyncio.get_running_loop().time() - self.started
+        self.pending.append(fragment)
+        size, _ = wire.decode_varint(self.pending[0], 1)
+        if len(wire.reassemble(self.pending)[0]) < size:
+            return
+        request, = wire.parse_frames(self.keys, self.pending)
+        self.pending.clear()
+        cmd = request['cmd']
+        self.requests.append((cmd, request['sec_flag'], request['data']))
+        if cmd == CMD_DEVICE_INFO:
+            data, flag, offset = self.info, SEC_LOGIN_KEY, 0
+        elif cmd == CMD_PAIR:
+            data, flag, offset = self.status, self.flag, self.offset
+        else:
+            self.command_count += 1
+            return
+        reply = wire.TuyaBleFrame(9, request['sn'] + offset, cmd, data)
+        parts = wire.fragment(wire.encrypt_frame(self.keys[flag], flag, reply.to_bytes()))
+        if self.corrupt_length:
+            parts[0] = bytes([0, parts[0][1] + 1]) + parts[0][2:]
+        for part in parts:
+            self.notify(None, part)
+
+
+class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.transport = Transport()
+        self.enterContext(patch.object(ble, 'establish_connection', self.transport.connect))
+
+    async def test_bound_reconnect(self):
+        session = make_session()
+        assert await session.async_connect()
+        assert session.authenticated and session.failure_stage is None
+        assert self.transport.delay < 1
+        assert self.transport.requests == [(CMD_DEVICE_INFO, SEC_LOGIN_KEY, b'\0\x14'),
+                                           (CMD_PAIR, SEC_SESSION_KEY, UUID.encode() + LOGIN + VIRTUAL)]
+
+    async def test_bad_ack(self):
+        for field, value in [('status', b''), ('status', b'\x02'), ('status', b'\0extra'),
+                             ('offset', -1), ('flag', SEC_LOGIN_KEY), ('info', bytes(12)),
+                             ('info', INFO[:-1])]:
+            with self.subTest(field=field, value=value), patch.object(self.transport, field, value):
+                session = make_session()
+                assert not await session.async_connect()
+                assert session.failure_stage == ('device info' if field == 'info' else 'reauthentication')
+                self.assert_cleared(session)
+
+    async def test_expired_and_incomplete(self):
+        for corrupt in (True, False):
+            self.transport.corrupt_length = corrupt
+            with patch.object(ble, '_REPLY_TIMEOUT', 0.4 if corrupt else 0.01):
+                session = make_session()
+                assert not await session.async_connect()
+                assert session.failure_stage == 'device info'
+                self.assert_cleared(session)
+
+    async def test_old_callback_ignored(self):
+        new_session = make_session()
+        assert await new_session.async_connect()
+        notify, drop = self.transport.notify, self.transport.dropped
+        await new_session.async_disconnect()
+        notify(None, b'stale')
+        assert not new_session.authenticated
+        assert not new_session._notif_buf
+        assert await new_session.async_connect()  # even when the client object is reused
+        notify(None, b'stale')
+        drop(self.transport)
+        assert new_session.authenticated and not new_session._notif_buf
+
+    async def test_late_proxy(self):
+        session = make_session(None)
+        assert not await session.async_connect()
+        assert session.failure_stage == 'discovery'
+        assert not session.set_ble_device(SimpleNamespace(address='02:00:00:00:00:02'))
+        assert session.set_ble_device(DEVICE)
+        assert not session.set_ble_device(DEVICE)
+        assert await session.async_connect_single_attempt()
+
+    async def test_conflicting_record(self):
+        session = make_session()
+        session._record['device_id'] = 'different'
+        assert not await session.async_connect()
+        assert session.failure_stage == 'identity'
+        assert not self.transport.requests
+
+    async def test_wrong_characteristics(self):
+        with patch.object(self.transport, 'get_characteristic', return_value=None):
+            session = make_session()
+            assert not await session.async_connect()
+            assert session.failure_stage == 'characteristics'
+            assert not self.transport.requests
+
+    async def test_interrupted_handshake(self):
+        session = make_session()
+        async def interrupt(*args, **kwargs):
+            await self.transport.disconnect()
+            raise ConnectionError('sensitive fixture')
+
+        with patch.object(self.transport, 'write_gatt_char', interrupt), self.assertLogs(ble.__name__) as logs:
+            assert not await session.async_connect()
+        assert 'sensitive fixture' not in str(logs.output) and MAC not in str(logs.output)
+        assert session.failure_stage == 'device info'
+        self.assert_cleared(session)
+
+    async def test_cancelled_reauthentication(self):
+        session = make_session()
+        write = self.transport.write_gatt_char
+
+        async def cancel(*args, **kwargs):
+            if self.transport.requests:
+                raise asyncio.CancelledError
+            await write(*args, **kwargs)
+
+        with patch.object(self.transport, 'write_gatt_char', cancel), self.assertRaises(asyncio.CancelledError):
+            await session.async_connect()
+        assert session.failure_stage == 'reauthentication'
+        self.assert_cleared(session)
+
+    def assert_cleared(self, session):
+        assert not session.authenticated and not session.is_connected
+        assert not session._notif_buf and session._session_key is None
+        assert SEC_SESSION_KEY not in session._keys
+
+    async def test_disconnect_clears_session(self):
+        session = make_session()
+        assert await session.async_connect()
+        self.transport.notify(None, b'pending')
+        await self.transport.disconnect()
+        self.assert_cleared(session)
+        assert session.failure_stage == 'disconnect'
+
+    async def test_unsupported_control(self):
+        transport = self.transport
+        session = make_session()
+        assert not await session.async_control('unlock')
+        assert not transport.requests
+        assert await session.async_connect()
+        for action in ('lock', 'unlock', 'read', 'toggle'):
+            assert not await session.async_control(action)
+        assert transport.command_count == 0
+        assert len(transport.requests) == 2 and not transport.pending

@@ -188,6 +188,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, ble_device, login_key, virtual_id, device_uuid,
             protocol_version=protocol_version,
             monitor_only=profile.get('monitor_only', False),
+            address=mac, record=dev_data, profile=profile,
         )
         coordinator = TuyaBLELockCoordinator(
             hass, entry, mac, device_name, dev_data, ble_device, session, profile,
@@ -204,7 +205,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             change: bluetooth.BluetoothChange,
             _session=session,
             _coordinator=coordinator,
+            _monitor=profile.get('monitor_only', False),
         ) -> None:
+            if _monitor and not service_info.connectable:
+                return
             if _session.set_ble_device(service_info.device):
                 entry.async_create_background_task(
                     hass, _coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',

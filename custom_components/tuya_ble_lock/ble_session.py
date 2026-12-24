@@ -20,7 +20,10 @@ from homeassistant.core import HomeAssistant
 
 from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
+from .capabilities import Capabilities
+from .device_profiles import valid_address
 from .const import (
+    SERVICE_UUID,
     WRITE_UUID,
     NOTIFY_UUID,
     CMD_DEVICE_INFO,
@@ -40,11 +43,12 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_REPLY_TIMEOUT = 6.0
 
 
 def confirmed_reconnect(frames, request_sn):
     return any(f.get('cmd') == CMD_PAIR and f.get('sec_flag') == SEC_SESSION_KEY
-               and f.get('ack_sn') == request_sn and f.get('data', b'')[:1] == b'\x00'
+               and f.get('ack_sn') == request_sn and f.get('data') == b'\x00'
                for f in frames)
 
 
@@ -65,8 +69,18 @@ class TuyaBLELockSession:
         auth_key: bytes | None = None,
         protocol_version: int = 4,
         monitor_only: bool = False,
+        *,
+        address: str | None = None,
+        record: dict | None = None,
+        profile: dict | None = None,
     ):
         self._monitor_only = monitor_only
+        self._address = (address or '').upper()
+        self._record = record or {}
+        self._profile = profile or {}
+        self._generation = 0
+        self.failure_stage: str | None = None
+        self._capabilities = Capabilities()
         self._hass = hass
         self._ble_device = ble_device
         self._login_key = login_key
@@ -92,6 +106,8 @@ class TuyaBLELockSession:
 
     def set_ble_device(self, ble_device) -> bool:
         """Update proxy routing and flag the first late advertisement."""
+        if self._monitor_only and ble_device.address.upper() != self._address:
+            return False
         first = self._ble_device is None
         self._ble_device = ble_device
         return first
@@ -110,6 +126,12 @@ class TuyaBLELockSession:
         write_char = self._client.services.get_characteristic(WRITE_UUID)
         notify_char = self._client.services.get_characteristic(NOTIFY_UUID)
         if write_char is not None and notify_char is not None:
+            if self._monitor_only and (
+                write_char.service_uuid != SERVICE_UUID or notify_char.service_uuid != SERVICE_UUID
+                or 'write-without-response' not in write_char.properties
+                or 'notify' not in notify_char.properties
+            ):
+                return None, None
             self._write_uuid = WRITE_UUID
             self._notify_uuid = NOTIFY_UUID
             _LOGGER.debug("Using FD50 GATT characteristics")
@@ -189,8 +211,10 @@ class TuyaBLELockSession:
             raw = frame.to_bytes()
             encrypted = ble_protocol.encrypt_frame(key, sec_flag, raw)
             writes = ble_protocol.fragment(encrypted, mtu=20, protocol_version=self._protocol_version)
-        _LOGGER.debug("GATT WRITE cmd=0x%04x sec=%d frags=%d", cmd, sec_flag, len(writes))
+        generation = self._generation
         for w in writes:
+            if self._monitor_only and (generation != self._generation or not self._client.is_connected):
+                raise ConnectionError
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
             await asyncio.sleep(0.05)
         return frame.sn
@@ -243,7 +267,10 @@ class TuyaBLELockSession:
 
         Does NOT clear buffer at start — processes any pending data first.
         """
+        generation = self._generation
         async with self._lock:
+            if self._monitor_only and (not self.authenticated or generation != self._generation):
+                return []
             frames: list[dict] = []
             # Process any already-buffered notifications first
             if self._notif_buf:
@@ -256,8 +283,12 @@ class TuyaBLELockSession:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.2)
+                if self._monitor_only and generation != self._generation:
+                    return []
                 if self._notif_buf:
                     await asyncio.sleep(0.3)
+                    if self._monitor_only and generation != self._generation:
+                        return []
                     raw = list(self._notif_buf)
                     self._notif_buf.clear()
                     parsed = parse_frames(self._keys, raw)
@@ -280,7 +311,7 @@ class TuyaBLELockSession:
             return
         all_dps = []
         for f in frames:
-            if self._monitor_only and (not self.is_connected or f.get('sec_flag') != SEC_SESSION_KEY):
+            if self._monitor_only and (not self.authenticated or f.get('sec_flag') != SEC_SESSION_KEY):
                 continue
             dps = self._extract_dps_from_frame(f)
             all_dps.extend(dps)
@@ -302,76 +333,163 @@ class TuyaBLELockSession:
         async with self._connect_lock:
             return await self._async_connect_inner()
 
-    async def _reconnect_once(self) -> bool:
-        """Strict FD50 diagnostic for the B208APRO. Never attempt activation."""
-        stage = 'connect'
+    @property
+    def authenticated(self) -> bool:
+        """True only for a live, acknowledged monitor connection."""
+        return bool(self._monitor_only and self.is_connected and self._client
+                    and self._client.is_connected and self._session_key
+                    and self._capabilities.allows('ble', 'read'))
+
+    async def async_control(self, action: str) -> bool:
+        """No directional payload or acceptance contract is verified yet."""
+        return False
+
+    def _invalidate_monitor(self) -> None:
+        self._generation += 1
         self.is_connected = False
+        self._session_key = None
         self._keys.pop(SEC_SESSION_KEY, None)
+        self._keys.pop(SEC_AUTH_SESSION, None)
+        self._notif_buf.clear()
+        self._capabilities = Capabilities()
+
+    async def _reconnect_once(self) -> bool:
+        """Attempt only the existing bound FD50 exchange."""
+        stage = 'connect'
+        self.failure_stage = None
         try:
             await self.async_disconnect()
-            self._client = await establish_connection(
+            generation = self._generation
+
+            def disconnected(source):
+                if generation == self._generation and source is self._client:
+                    self.failure_stage = 'disconnect'
+                    self._invalidate_monitor()
+
+            client = await establish_connection(
                 client_class=BleakClientWithServiceCache, device=self._ble_device,
-                name='tuya_ble_lock', disconnected_callback=self._on_disconnect,
+                name='tuya_ble_lock', disconnected_callback=disconnected,
                 max_attempts=2, use_services_cache=True,
                 ble_device_callback=lambda: self._ble_device,
             )
-            _LOGGER.info('BLE check: GATT connected')
+            self._client = client
+
+            def active():
+                return (generation == self._generation and client is self._client
+                        and client.is_connected)
+
+            def notified(sender, data):
+                if active():
+                    self._notif_buf.append(bytes(data))
+
+            if not active() or client.address.upper() != self._address:
+                raise ConnectionError
+            stage = 'characteristics'
             if self._resolve_gatt_uuids() != (WRITE_UUID, NOTIFY_UUID):
-                _LOGGER.warning('BLE check: expected FD50 characteristics missing')
-                return False
+                raise ValueError
             stage = 'subscribe'
-            self._notif_buf.clear()
-            await self._client.start_notify(NOTIFY_UUID, self._on_notify)
-            _LOGGER.info('BLE check: notifications enabled')
+            await client.start_notify(NOTIFY_UUID, notified)
+            if not active():
+                raise ConnectionError
             stage = 'device info'
-            info_sn = await self._send_encrypted(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
-            _LOGGER.info('BLE check: device info request sent')
-            frames = await self._monitor_reply(CMD_DEVICE_INFO)
-            info = next((f['data'] for f in frames if f['cmd'] == CMD_DEVICE_INFO
-                         and f.get('ack_sn') == info_sn
-                         and f['sec_flag'] == SEC_LOGIN_KEY and len(f['data']) >= 12), None)
-            if not info or info[5] != 1 or not self._client.is_connected:
-                _LOGGER.warning('BLE check: bound device info unconfirmed')
-                return False
+            info = await self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
+            if not active() or len(info) < 12 or info[5] != 1:
+                raise ValueError
             stage = 'reauthentication'
             self._derive_session(info[6:12])
             payload = self._device_uuid.encode() + self._login_key + self._virtual_id
-            if len(payload) != 44:
-                return False
-            sn = await self._send_encrypted(CMD_PAIR, payload, SEC_SESSION_KEY)
-            reply = await self._monitor_reply(CMD_PAIR)
-            if not self._client.is_connected or not confirmed_reconnect(reply, sn):
-                _LOGGER.warning('BLE check: no matching positive acknowledgement')
-                return False
+            await self._monitor_exchange(CMD_PAIR, payload, SEC_SESSION_KEY)
+            if not active():
+                raise ConnectionError
+            self._capabilities = Capabilities.for_target(
+                self._record, self._address, (), self._profile,
+                ble_authenticated=True, ble_available=True,
+            )
+            if not self._capabilities.allows('ble', 'read'):
+                raise PermissionError
             self.is_connected = True
-            _LOGGER.info('BLE check: reconnect acknowledged')
-            self._dispatch_dp_reports(reply)
             return True
+        except asyncio.CancelledError:
+            self.failure_stage = stage
+            raise
         except Exception as exc:
-            self.is_connected = False
+            self.failure_stage = stage
             _LOGGER.warning('BLE check: stopped at %s (%s)', stage, type(exc).__name__)
             return False
         finally:
             if not self.is_connected:
                 await self.async_disconnect()
 
-    async def _monitor_reply(self, command):
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline and self._client.is_connected:
-            await asyncio.sleep(0.15)
-            if self._notif_buf:
-                frames = parse_frames(self._keys, list(self._notif_buf))
-                if any(f['cmd'] == command for f in frames):
-                    self._notif_buf.clear()
-                    return frames
-        _LOGGER.warning('BLE check: reply missing; link active=%s', self._client.is_connected)
-        return []
+    async def _monitor_exchange(self, command, data, flag) -> bytes:
+        """Consume one complete reply, leaving subsequent reports for collection."""
+        generation = self._generation
+        self._notif_buf.clear()
+        async with asyncio.timeout(_REPLY_TIMEOUT):
+            sn = await self._send_encrypted(command, data, flag)
+            payload = bytearray()
+            index = 0
+            while True:
+                if generation != self._generation or not self._client.is_connected:
+                    raise ConnectionError
+                if not self._notif_buf:
+                    await asyncio.sleep(0.05)
+                    continue
+                part = self._notif_buf.pop(0)
+                seq, pos = ble_protocol.decode_varint(part)
+                if seq != index:
+                    raise ValueError
+                if index == 0:
+                    size, pos = ble_protocol.decode_varint(part, pos)
+                    if part[pos] >> 4 != self._protocol_version:
+                        raise ValueError
+                    pos += 1
+                if pos >= len(part):
+                    raise ValueError
+                payload.extend(part[pos:])
+                index += 1
+                if len(payload) >= size:
+                    break
+            if len(payload) != size or payload[0] != flag:
+                raise ValueError
+            raw = ble_protocol.decrypt_frame(self._keys[flag], bytes(payload))
+            frame = ble_protocol.TuyaBleFrame.from_bytes(raw)
+            if command == CMD_PAIR:
+                reply = dict(cmd=frame.code, ack_sn=frame.ack_sn, sec_flag=flag, data=frame.data)
+                if not confirmed_reconnect([reply], sn):
+                    raise PermissionError
+            elif frame.code != command or frame.ack_sn != sn:
+                raise ValueError
+            return frame.data
+
+    def _matches_monitor_record(self) -> bool:
+        """Allow older passive records without account metadata, never conflicts."""
+        device_id = self._record.get('device_id')
+        return (
+            valid_address(self._address)
+            and self._record.get('address', self._address) == self._address
+            and self._record.get('product_id') == '0w6ulw3t'
+            and self._record.get('category', 'jtmspro') == 'jtmspro'
+            and self._record.get('uuid') == self._device_uuid
+            and isinstance(self._device_uuid, str) and self._device_uuid.isascii()
+            and len(self._device_uuid) == 16 and len(self._login_key) == 6
+            and len(self._virtual_id) == 22 and bool(self._virtual_id.rstrip(b'\0'))
+            and (device_id is None or (isinstance(device_id, str) and device_id.isascii()
+                 and device_id.isprintable() and device_id.encode().ljust(22, b'\0') == self._virtual_id))
+            and self._record.get('login_key') == self._login_key.hex()
+            and self._record.get('virtual_id') == self._virtual_id.hex()
+        )
 
     async def _async_connect_inner(self, max_attempts: int = 3) -> bool:
         if self._monitor_only:
-            if self._ble_device is None:
+            if self._ble_device is None or self._ble_device.address.upper() != self._address:
+                self.failure_stage = 'discovery'
+                await self.async_disconnect()
                 return False
-            if self.is_connected and self._client and self._client.is_connected:
+            if not self._matches_monitor_record():
+                self.failure_stage = 'identity'
+                await self.async_disconnect()
+                return False
+            if self.authenticated:
                 return True
             return await self._reconnect_once()
         if self.is_connected:
@@ -561,17 +679,20 @@ class TuyaBLELockSession:
         return True
 
     async def async_disconnect(self) -> None:
-        if self._client:
+        if self._monitor_only:
+            self._invalidate_monitor()
+        client, self._client = self._client, None
+        if client:
             try:
-                await self._client.stop_notify(self._notify_uuid)
+                await client.stop_notify(self._notify_uuid)
             except Exception:
                 pass
             try:
-                await self._client.disconnect()
+                await client.disconnect()
             except Exception:
                 pass
-            self._client = None
-        self.is_connected = False
+        if not self._monitor_only:
+            self.is_connected = False
 
     def _build_dp_payload(self, dp_id: int, dp_type: int, value: bytes) -> tuple[int, bytes]:
         """Build DP write command + payload for the correct protocol version.
