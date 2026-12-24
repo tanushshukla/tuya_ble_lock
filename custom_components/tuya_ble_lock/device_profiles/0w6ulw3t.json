@@ -1,6 +1,7 @@
 {
   "model": "B208APRO", "product_id": "0w6ulw3t", "category": "jtmspro",
   "name": "ICCSSI B208APRO", "monitor_only": true,
+  "capabilities": {"ble": ["read"], "tuya": []},
   "entities": {"battery_sensor": {"dp": [8]}},
   "state_map": {
     "8": {"key": "battery_percent", "parse": "battery_percent"},

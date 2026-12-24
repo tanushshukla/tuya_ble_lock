@@ -170,7 +170,14 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_monitor(self, user_input=None):
         """Add one owner-confirmed B208APRO without a separate cloud login."""
         if user_input is None:
+            accounts = {
+                entry.entry_id: f'{entry.title} ({entry.entry_id[-6:]})'
+                for entry in self.hass.config_entries.async_entries('tuya')
+            }
+            if not accounts:
+                return self.async_abort(reason='invalid_monitor')
             return self.async_show_form(step_id='monitor', data_schema=vol.Schema({
+                vol.Required('tuya_entry_id'): vol.In(accounts),
                 vol.Required('device_id'): str,
                 vol.Required('address'): str,
                 vol.Required('confirm', default=False): bool,
@@ -187,7 +194,7 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await store.async_load()
         record = monitor_record(
             self.hass.config_entries.async_entries('tuya'), user_input['device_id'].strip(),
-            info.address, address, store.devices,
+            info.address, address, store.devices, entry_id=user_input.get('tuya_entry_id'),
         )
         if not record:
             return self.async_abort(reason='invalid_monitor')

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Mapping
 from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,21 +65,35 @@ async def async_get_profile_choices(hass) -> dict[str, str]:
     return await hass.async_add_executor_job(_get_profile_choices_sync)
 
 
+def valid_address(address):
+    return isinstance(address, str) and bool(re.fullmatch(r'(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}', address))
+
+
 def from_sharing(entries, device_id):
     """Read only the selected B208APRO from an existing Tuya SDK session."""
+    if not isinstance(device_id, str) or not 0 < len(device_id) <= 22 or not device_id.isascii() or not device_id.isprintable():
+        return None
+    matches = []
     for entry in entries:
+        state = getattr(entry, 'state', 'loaded')
+        if getattr(state, 'value', state) != 'loaded':
+            continue
         manager = getattr(getattr(entry, 'runtime_data', None), 'manager', None)
-        device = getattr(manager, 'device_map', {}).get(device_id)
-        if not device or device.category != 'jtmspro' or device.id != device_id:
-            continue
-        if device.product_id != '0w6ulw3t':
-            continue
-        key = getattr(device, 'local_key', None)
-        uuid = getattr(device, 'uuid', None)
-        if all(isinstance(v, str) and v.isascii() and len(v) == 16 for v in (key, uuid)):
-            return dict(device_id=device.id, product_id=device.product_id,
-                        name=device.name, uuid=uuid, local_key=key)
-    return None
+        devices = getattr(manager, 'device_map', None)
+        if isinstance(devices, Mapping) and device_id in devices:
+            matches.append(devices[device_id])
+    if len(matches) != 1:
+        return None
+    device = matches[0]
+    if (getattr(device, 'category', None) != 'jtmspro' or getattr(device, 'id', None) != device_id
+            or getattr(device, 'product_id', None) != '0w6ulw3t'):
+        return None
+    key = getattr(device, 'local_key', None)
+    uuid = getattr(device, 'uuid', None)
+    if not all(isinstance(v, str) and v.isascii() and len(v) == 16 for v in (key, uuid)):
+        return None
+    return dict(device_id=device_id, product_id=device.product_id, category=device.category,
+                name=getattr(device, 'name', None) or 'B208APRO', uuid=uuid, local_key=key)
 
 
 def verified_device(mac, data, selected_mac, selected_id):
@@ -88,18 +104,40 @@ def verified_device(mac, data, selected_mac, selected_id):
             and len((data.get('local_key') or '').encode()) == 16)
 
 
-def monitor_record(entries, device_id, address, selected_mac, devices):
+def selected_device(entries, entry_id, device_id):
+    """Resolve only the requested HA entry, never another copy of the device."""
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        return None
+    selected = [entry for entry in entries if getattr(entry, 'entry_id', None) == entry_id]
+    if len(selected) != 1:
+        return None
+    return from_sharing(selected, device_id)
+
+
+def monitor_record(entries, device_id, address, selected_mac, devices, *, entry_id=None):
     """Prepare a unique monitor record for an explicitly selected FD50 lock."""
-    data = from_sharing(entries, device_id)
+    if not valid_address(address) or not valid_address(selected_mac):
+        return None
+    if entry_id is None:
+        # Legacy, unscoped monitor inputs cannot select a real HA account.
+        entries = list(entries)
+        if any(hasattr(entry, 'entry_id') for entry in entries):
+            return None
+        data = from_sharing(entries, device_id)
+    else:
+        data = selected_device(entries, entry_id, device_id)
     if not data or not verified_device(address, data, selected_mac, device_id):
         return None
     virtual_id = device_id.encode().ljust(22, b'\0').hex()
-    if address.upper() in devices or any(
-        d.get('virtual_id') == virtual_id or d.get('uuid') == data['uuid']
-        for d in devices.values()
+    if any(
+        mac.upper() == address.upper() or d.get('device_id') == device_id
+        or str(d.get('virtual_id')).lower() == virtual_id or d.get('uuid') == data['uuid']
+        for mac, d in devices.items()
     ):
         return None
     return dict(name=data['name'], uuid=data['uuid'], product_id=data['product_id'],
+                category=data['category'], tuya_entry_id=entry_id, device_id=device_id,
+                address=address.upper(),
                 login_key=data['local_key'][:6].encode().hex(), virtual_id=virtual_id)
 
 
