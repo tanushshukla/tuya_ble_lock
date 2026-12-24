@@ -5,7 +5,7 @@
       "monitor": {
         "title": "Monitor one ICCSSI B208APRO",
         "description": "Set up the official Tuya integration first. Wake the lock and check both identifiers in Smart Life. Authentication is experimental. No lock controls will be added.",
-        "data": {"device_id": "Virtual ID", "address": "Bluetooth address (colon-separated)", "confirm": "I verified both identifiers belong to this lock"}
+        "data": {"tuya_entry_id": "Official Tuya account", "device_id": "Virtual ID", "address": "Bluetooth address (colon-separated)", "confirm": "I verified both identifiers belong to this lock"}
       },
       "cloud_login": {
         "title": "Tuya Cloud Credentials",
@@ -41,6 +41,14 @@
       "lock": { "name": "Lock" }
     },
     "sensor": {
+      "mechanism": { "name": "Lock mechanism" },
+      "handle": { "name": "Handle engagement" },
+      "door": { "name": "Door position" },
+      "last_contact": { "name": "Last authenticated BLE contact" },
+      "ble_transport": { "name": "BLE session" },
+      "tuya_transport": { "name": "Tuya reporting" },
+      "failure_stage": { "name": "BLE failure stage" },
+      "command_outcome": { "name": "Last command outcome" },
       "battery": { "name": "Battery" },
       "battery_state": { "name": "Battery state" },
       "uuid": { "name": "UUID" },

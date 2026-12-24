@@ -7,7 +7,7 @@ import logging
 import random
 import struct
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .device_profiles import parse_dp_value
+from .observations import CURRENT_FIELDS, Evidence, Observation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=f"Tuya BLE Lock {device_name}",
+            config_entry=entry,
             update_interval=timedelta(hours=12),
         )
         self._entry = entry
@@ -63,7 +65,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._stopping: bool = False
 
         # Listen for HA shutdown to cancel background tasks
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop)
+        entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop))
 
         # Build state dict from profile's state_map
         self.state: dict[str, Any] = {}
@@ -71,6 +73,22 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             key = mapping.get("key", "")
             if key and key != "_ignore" and key not in self.state:
                 self.state[key] = None
+
+        self._monitor = profile.get('monitor_only', False)
+        self._expiry_timer: asyncio.TimerHandle | None = None
+        if self._monitor:
+            # No verified lifetime or decoder for physical B208APRO state.
+            self.evidence = Evidence(mac)
+            diagnostics = {
+                **dict.fromkeys(CURRENT_FIELDS),
+                'ble_transport': 'disconnected',
+                'tuya_transport': 'unavailable',
+                'failure_stage': None,
+                'last_contact': None,
+                'command_outcome': None,
+            }
+            self.diagnostic_keys = tuple(diagnostics)
+            self.state.update(diagnostics)
 
         # Register push callback so DP reports update state in real-time
         self._session.set_dp_report_callback(self._process_dp_reports)
@@ -91,8 +109,75 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def profile(self) -> dict:
         return self._profile
 
+    @callback
+    def on_tuya_report(self, report: dict) -> None:
+        """Ignore dispatcher arguments and cached data: no validated report format."""
+
+    @callback
+    def record_command_outcome(self, outcome: str) -> None:
+        """Publish only the dispatcher's result; never infer physical state."""
+        if self._monitor and not self._stopping:
+            self.state['command_outcome'] = (
+                outcome if outcome in ('accepted', 'rejected', 'uncertain') else None
+            )
+            self.async_update_listeners()
+
+    @callback
+    def _publish_transport(self, *, contact: bool = False) -> None:
+        if not self._monitor or self._stopping:
+            return
+        authenticated = self._session.authenticated
+        stage = self._session.failure_stage
+        if stage not in (None, 'discovery', 'identity', 'connect', 'characteristics',
+                         'subscribe', 'device info', 'reauthentication', 'disconnect'):
+            stage = 'other'
+        self.state['failure_stage'] = stage
+        self.state['ble_transport'] = 'authenticated' if authenticated else 'disconnected'
+        if authenticated and contact:
+            self.state['last_contact'] = datetime.now(UTC)
+        self.async_update_listeners()
+
+    @callback
+    def _accept_observation(self, report: Observation) -> None:
+        """Only for observations already verified by their transport decoder."""
+        if self._stopping or not self.evidence.accept(report):
+            return
+        if report.field in CURRENT_FIELDS:
+            self._refresh_physical_state()
+        else:
+            self.state[report.field] = report.value
+            self._publish_transport(contact=True)
+
+    @callback
+    def _refresh_physical_state(self) -> None:
+        if self._expiry_timer:
+            self._expiry_timer.cancel()
+            self._expiry_timer = None
+        if self._stopping:
+            return
+        now = datetime.now(UTC)
+        for key in CURRENT_FIELDS:
+            self.state[key] = self.evidence.value(key, now)
+        if deadline := self.evidence.next_expiry(now):
+            self._expiry_timer = self.hass.loop.call_later(
+                (deadline - now).total_seconds(), self._refresh_physical_state,
+            )
+        self.async_update_listeners()
+
     def _process_dp_reports(self, dps: list[dict]) -> None:
         """Update state from DP reports using profile's state_map."""
+        if self._monitor:
+            if self._stopping or not self._session.authenticated:
+                return
+            received = datetime.now(UTC)
+            for dp in dps:
+                key = {8: 'battery_percent', 47: 'motor_report'}.get(dp.get('id'))
+                raw = dp.get('raw')
+                if key and isinstance(raw, bytes):
+                    self._accept_observation(Observation(
+                        self._mac, 'ble', key, parse_dp_value(raw, key), None, received,
+                    ))
+            return
         _LOGGER.debug("Processing %d DPs", len(dps))
         state_map = self._profile.get("state_map", {})
         changed = False
@@ -114,6 +199,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     def _reset_idle_timer(self) -> None:
         """Reset the idle disconnect timer. Call after every operation."""
+        if self._stopping:
+            return
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -158,7 +245,9 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                                             len(frames), len(raw))
                             self._session._dispatch_dp_reports(frames)
         except Exception as exc:
-            _LOGGER.debug("Notification listener error: %s", exc)
+            _LOGGER.debug("Notification listener error: %s", type(exc).__name__)
+        finally:
+            self._publish_transport()
         _LOGGER.debug("Notification listener stopped")
 
     async def _idle_disconnect(self) -> None:
@@ -169,6 +258,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         if self._session.is_connected:
             _LOGGER.debug("Idle timeout (%ds), disconnecting BLE", IDLE_DISCONNECT_SECONDS)
             await self._session.async_disconnect()
+            self._publish_transport()
         # Listener will exit on its own when is_connected becomes False
 
     @property
@@ -183,6 +273,15 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._keepalive_task.cancel()
         if self._idle_timer is not None:
             self._idle_timer.cancel()
+        if self._expiry_timer:
+            self._expiry_timer.cancel()
+        if self._listener_task and not self._listener_task.done():
+            self._listener_task.cancel()
+
+    async def async_shutdown(self) -> None:
+        """HA registers this hook with the config entry on construction."""
+        await self._on_ha_stop(None)
+        await super().async_shutdown()
 
     async def async_set_persistent_connection(self, enabled: bool) -> None:
         """Enable or disable persistent BLE connection."""
@@ -218,11 +317,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         backoff = 60
         # Stagger startup: wait a random 10-60s before first attempt
         await asyncio.sleep(random.uniform(10, 60))
-        _LOGGER.debug("Persistent connection keepalive started for %s", self._mac)
+        _LOGGER.debug("Persistent connection keepalive started")
         try:
             while self._persistent_connection and not self._stopping:
                 if not self._session.is_connected:
-                    _LOGGER.debug("Persistent connection: reconnecting %s...", self._mac)
+                    _LOGGER.debug("Persistent connection: reconnecting")
                     async with self._op_lock:
                         try:
                             await self._async_ensure_connected()
@@ -230,14 +329,14 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                             self._start_listener()
                             backoff = 60  # reset on success
                         except Exception as exc:
-                            _LOGGER.debug("Persistent reconnect failed for %s: %s", self._mac, exc)
+                            _LOGGER.debug("Persistent reconnect failed: %s", type(exc).__name__)
                             backoff = min(backoff * 2, 600)  # max 10min
                 # Add jitter to prevent thundering herd with multiple devices
                 jitter = random.uniform(0.8, 1.2)
                 await asyncio.sleep(backoff * jitter)
         except asyncio.CancelledError:
             pass
-        _LOGGER.debug("Persistent connection keepalive stopped for %s", self._mac)
+        _LOGGER.debug("Persistent connection keepalive stopped")
 
     async def _fetch_status(self) -> None:
         """Collect DP reports from the lock. Call while connected.
@@ -260,7 +359,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("Status collect: %d frames", len(extra))
                 self._session._dispatch_dp_reports(extra)
             except Exception as exc:
-                _LOGGER.warning("Status fetch failed: %s", exc)
+                _LOGGER.warning("Status fetch failed: %s", type(exc).__name__)
 
     async def async_one_shot_status(self) -> None:
         """Single-attempt status fetch at startup. No retries."""
@@ -269,11 +368,14 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 if not await self._session.async_connect_single_attempt():
                     _LOGGER.debug("One-shot status: lock not responding, skipping")
                     return
+                self._publish_transport(contact=True)
                 await self._fetch_status()
                 self._reset_idle_timer()
             except Exception as exc:
-                _LOGGER.debug("One-shot status failed: %s", exc)
+                _LOGGER.debug("One-shot status failed: %s", type(exc).__name__)
                 await self._session.async_disconnect()
+            finally:
+                self._publish_transport()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Connect to the lock and refresh all status DPs."""
@@ -281,8 +383,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         since_fail = time.monotonic() - self._last_connect_failure
         if not self._session.is_connected and since_fail < CONNECT_COOLDOWN_SECONDS:
             _LOGGER.debug(
-                "Poll: skipping %s, last connect failed %ds ago (cooldown %ds)",
-                self._mac, int(since_fail), CONNECT_COOLDOWN_SECONDS,
+                "Poll: last connect failed %ds ago (cooldown %ds)",
+                int(since_fail), CONNECT_COOLDOWN_SECONDS,
             )
             return self.state
         async with self._op_lock:
@@ -291,16 +393,19 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 await self._fetch_status()
                 self._reset_idle_timer()
             except UpdateFailed:
-                _LOGGER.debug("Poll: BLE connect failed for %s, returning stale state", self._mac)
+                _LOGGER.debug("Poll: BLE connect failed, retaining last reports")
             except Exception as exc:
-                _LOGGER.debug("Poll error for %s: %s", self._mac, exc)
+                _LOGGER.debug("Poll error: %s", type(exc).__name__)
         return self.state
 
     async def _async_ensure_connected(self) -> None:
         if not self._session.is_connected:
-            if not await self._session.async_connect():
-                self._last_connect_failure = time.monotonic()
-                raise UpdateFailed("BLE connection to lock failed")
+            try:
+                if not await self._session.async_connect():
+                    self._last_connect_failure = time.monotonic()
+                    raise UpdateFailed("BLE connection to lock failed")
+            finally:
+                self._publish_transport(contact=True)
 
     def _build_unlock_payload(self, action_unlock: bool) -> bytes:
         """Build unlock/lock DP RAW payload.

@@ -22,6 +22,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(TuyaBLEBatterySensor(coordinator, entry))
         if profile.get('monitor_only'):
             entities.append(MotorReport(coordinator, entry))
+            for key in getattr(coordinator, 'diagnostic_keys', ()):
+                entities.append(MonitorDiagnostic(coordinator, entry, key))
     if entities:
         async_add_entities(entities)
 
@@ -39,6 +41,12 @@ class TuyaBLEBatterySensor(TuyaBLELockEntity, SensorEntity, RestoreEntity):
     _attr_device_class = SensorDeviceClass.BATTERY
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator, entry)
+        if coordinator.profile.get('monitor_only'):
+            self._attr_name = 'Last battery report'
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
     @property
     def unique_id(self):
@@ -78,3 +86,18 @@ class MotorReport(TuyaBLELockEntity, SensorEntity):
     @property
     def native_value(self):
         return self.coordinator.state.get('motor_report')
+
+
+class MonitorDiagnostic(TuyaBLELockEntity, SensorEntity):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, entry, key: str):
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f'{self._mac}_{key}'
+        self._attr_translation_key = key
+        if key == 'last_contact':
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    @property
+    def native_value(self):
+        return self.coordinator.state[self._attr_translation_key]
