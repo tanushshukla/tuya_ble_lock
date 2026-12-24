@@ -216,9 +216,12 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._idle_timer = None
         if not self._persistent_connection:
             loop = self.hass.loop
-            self._idle_timer = loop.call_later(
-                IDLE_DISCONNECT_SECONDS, lambda: asyncio.ensure_future(self._idle_disconnect())
-            )
+
+            def expired() -> None:
+                loop.create_task(self._idle_disconnect(timer))
+
+            timer = loop.call_later(IDLE_DISCONNECT_SECONDS, expired)
+            self._idle_timer = timer
         # Start background listener if not already running
         self._start_listener()
 
@@ -260,7 +263,17 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._publish_transport()
         _LOGGER.debug("Notification listener stopped")
 
-    async def _idle_disconnect(self) -> None:
+    async def _idle_disconnect(self, timer: asyncio.TimerHandle) -> None:
+        """A fired deadline may already be queued when BLE use renews it."""
+        if not self._monitor:
+            await self._disconnect_if_idle()
+            return
+        async with self._op_lock:
+            if self._stopping or self._idle_timer is not timer or timer.cancelled():
+                return
+            await self._disconnect_if_idle()
+
+    async def _disconnect_if_idle(self) -> None:
         """Disconnect after idle timeout."""
         self._idle_timer = None
         if self._persistent_connection:

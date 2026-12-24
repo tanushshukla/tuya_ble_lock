@@ -45,6 +45,10 @@ class Dispatcher:
                 except Exception:
                     # No retry, alternate route, or disclosure of transport details.
                     return outcome
+                finally:
+                    # Renew before releasing the lock, including on cancellation.
+                    if route is c._session and route.is_connected:
+                        c._reset_idle_timer()
                 if acknowledged is True:
                     outcome = 'accepted'
                 elif acknowledged is False:

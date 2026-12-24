@@ -76,6 +76,63 @@ def test_cancel_after_handoff():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('cancel', [False, True])
+def test_queued_idle_expiry_during_ble_dispatch(cancel):
+    async def run():
+        c, ble, cloud = monitor()
+        c._reset_idle_timer()
+        old = c._idle_timer
+        ble.release.clear()
+        active = asyncio.create_task(c.dispatcher.async_request('unlock'))
+        # Fire the deadline now: its task runs after dispatch has taken the lock.
+        old._run()
+        await asyncio.wait_for(ble.started.wait(), 1)
+        ble.async_disconnect.assert_not_awaited()
+        if cancel:
+            active.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+            assert c.state['command_outcome'] == 'uncertain'
+        else:
+            ble.release.set()
+            assert await active == 'accepted'
+        await asyncio.sleep(0)
+        assert old.cancelled()
+        fresh = c._idle_timer
+        assert fresh is not old and not fresh.cancelled()
+        ble.async_disconnect.assert_not_awaited()
+        assert (ble.calls, cloud.calls) == (1, 0)
+        # A current expiry still disconnects, exclusively with other work.
+        async with c._op_lock:
+            fresh._run()
+            await asyncio.sleep(0)
+            ble.async_disconnect.assert_not_awaited()
+        await asyncio.sleep(0)
+        ble.async_disconnect.assert_awaited_once()
+        fresh.cancel()
+        await c.async_shutdown()
+    asyncio.run(run())
+
+
+def test_idle_expiry_during_shutdown():
+    async def run():
+        c, ble, cloud = monitor()
+        c._reset_idle_timer()
+        old = c._idle_timer
+        ble.release.clear()
+        active = asyncio.create_task(c.async_lock())
+        old._run()
+        await asyncio.wait_for(ble.started.wait(), 1)
+        shutdown = asyncio.create_task(c.async_shutdown())
+        await asyncio.sleep(0)
+        ble.release.set()
+        await asyncio.gather(active, shutdown)
+        ble.async_disconnect.assert_awaited_once()
+        assert c._idle_timer is None or c._idle_timer.cancelled()
+        assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('failure', [TimeoutError(), ConnectionError(), None, 1])
 def test_timeout_after_send(failure):
     async def run():
@@ -90,7 +147,10 @@ def test_cloud_preselected():
     async def run():
         c, ble, cloud = monitor()
         ble.authenticated = False
+        c._reset_idle_timer()
+        deadline = c._idle_timer
         await c.async_unlock()
+        assert c._idle_timer is deadline and not deadline.cancelled()
         assert (ble.calls, cloud.calls) == (0, 1)
         assert cloud.actions == ['unlock']
         cloud.available = False
@@ -98,6 +158,7 @@ def test_cloud_preselected():
             await c.async_lock()
         assert await c.dispatcher.async_request('toggle') == 'rejected'
         assert (ble.calls, cloud.calls) == (0, 1)
+        await c.async_shutdown()
     asyncio.run(run())
 
 
