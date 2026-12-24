@@ -24,6 +24,7 @@ from .const import (
     CONF_TUYA_REGION,
 )
 from .device_store import DeviceStore
+from .device_profiles import monitor_record
 from .tuya_cloud import async_fetch_auth_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +80,8 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         existing_entries = self._async_current_entries()
         if existing_entries:
             entry = existing_entries[0]
+            if entry.data.get('monitor_hub'):
+                return self.async_abort(reason='manual_monitor')
             device_store = DeviceStore(self.hass)
             await device_store.async_load()
             if device_store.get_device(self._mac):
@@ -116,6 +119,8 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         local_key = cloud_result.get("local_key", "")
         device_id = cloud_result.get("device_id", "")
         product_id = cloud_result.get("product_id", "")
+        if product_id == '0w6ulw3t':
+            return self.async_abort(reason='manual_monitor')
         name = cloud_result.get("name") or self._name or self._mac
         uuid = cloud_result.get("uuid") or self._uuid or ""
 
@@ -158,10 +163,49 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input=None):
         """Manual setup entry point."""
-        # If hub already exists, abort
         if self._async_current_entries():
-            return self.async_abort(reason="single_instance_allowed")
-        return await self.async_step_cloud_login()
+            return await self.async_step_monitor()
+        return self.async_show_menu(step_id='user', menu_options=['monitor', 'cloud_login'])
+
+    async def async_step_monitor(self, user_input=None):
+        """Add one owner-confirmed B208APRO without a separate cloud login."""
+        if user_input is None:
+            return self.async_show_form(step_id='monitor', data_schema=vol.Schema({
+                vol.Required('device_id'): str,
+                vol.Required('address'): str,
+                vol.Required('confirm', default=False): bool,
+            }))
+        address = user_input['address'].strip().upper()
+        info = bluetooth.async_last_service_info(self.hass, address, connectable=True)
+        fd50 = '0000fd50-0000-1000-8000-00805f9b34fb'
+        if not user_input['confirm'] or not info or (
+            fd50 not in info.service_uuids and fd50 not in info.service_data
+        ):
+            return self.async_abort(reason='invalid_monitor')
+        await self.async_set_unique_id('monitor_setup')
+        store = DeviceStore(self.hass)
+        await store.async_load()
+        record = monitor_record(
+            self.hass.config_entries.async_entries('tuya'), user_input['device_id'].strip(),
+            info.address, address, store.devices,
+        )
+        if not record:
+            return self.async_abort(reason='invalid_monitor')
+        manufacturer = info.manufacturer_data.get(0x07D0)
+        if info.service_data.get(fd50) and manufacturer and len(manufacturer) >= 20:
+            try:
+                advertised = _decrypt_uuid(bytes(info.service_data[fd50]), bytes(manufacturer[4:20]))
+            except (UnicodeError, ValueError):
+                advertised = None
+            if advertised and advertised != record['uuid']:
+                return self.async_abort(reason='invalid_monitor')
+        entries = self._async_current_entries()
+        await store.async_add_device(address, record)
+        if entries:
+            await self.hass.config_entries.async_reload(entries[0].entry_id)
+            return self.async_abort(reason='device_added')
+        await self.async_set_unique_id('tuya_ble_lock_hub')
+        return self.async_create_entry(title='Tuya BLE Locks', data={'monitor_hub': True})
 
     async def async_step_cloud_login(self, user_input=None):
         if user_input:
@@ -198,6 +242,8 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _create_hub_with_device(self, cloud_result: dict):
         """Create the hub entry and add the first device."""
+        if cloud_result.get('product_id') == '0w6ulw3t':
+            return self.async_abort(reason='manual_monitor')
         auth_key = cloud_result.get("auth_key", "")
         local_key = cloud_result.get("local_key", "")
         device_id = cloud_result.get("device_id", "")

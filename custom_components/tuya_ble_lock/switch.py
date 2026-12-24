@@ -14,6 +14,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
     entities = []
     for mac, coordinator in data.coordinators.items():
+        if coordinator.profile.get('monitor_only'):
+            continue
         profile = coordinator.profile or {}
         entities_cfg = profile.get("entities", {})
         entities.append(TuyaBLEPersistentConnectionSwitch(coordinator, entry))

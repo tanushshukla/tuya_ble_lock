@@ -42,6 +42,12 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def confirmed_reconnect(frames, request_sn):
+    return any(f.get('cmd') == CMD_PAIR and f.get('sec_flag') == SEC_SESSION_KEY
+               and f.get('ack_sn') == request_sn and f.get('data', b'')[:1] == b'\x00'
+               for f in frames)
+
+
 class DeviceAlreadyBoundError(Exception):
     """Raised when device is already bound and needs existing credentials or factory reset."""
 
@@ -58,7 +64,9 @@ class TuyaBLELockSession:
         device_uuid: str,
         auth_key: bytes | None = None,
         protocol_version: int = 4,
+        monitor_only: bool = False,
     ):
+        self._monitor_only = monitor_only
         self._hass = hass
         self._ble_device = ble_device
         self._login_key = login_key
@@ -82,9 +90,11 @@ class TuyaBLELockSession:
         self._write_uuid: str = WRITE_UUID
         self._notify_uuid: str = NOTIFY_UUID
 
-    def set_ble_device(self, ble_device) -> None:
-        """Update BLE device reference (called from bluetooth advertisement callback)."""
+    def set_ble_device(self, ble_device) -> bool:
+        """Update proxy routing and flag the first late advertisement."""
+        first = self._ble_device is None
         self._ble_device = ble_device
+        return first
 
     def _resolve_gatt_uuids(self) -> tuple[str | None, str | None]:
         """Find write and notify characteristic UUIDs from discovered services.
@@ -102,8 +112,10 @@ class TuyaBLELockSession:
         if write_char is not None and notify_char is not None:
             self._write_uuid = WRITE_UUID
             self._notify_uuid = NOTIFY_UUID
-            _LOGGER.debug("Using FD50 GATT characteristics for %s", self._ble_device.address)
+            _LOGGER.debug("Using FD50 GATT characteristics")
             return WRITE_UUID, NOTIFY_UUID
+        if self._monitor_only:
+            return None, None
 
         # Fall back: scan all services for write-without-response + notify chars
         write_uuid = None
@@ -135,7 +147,7 @@ class TuyaBLELockSession:
         self.is_connected = False
 
     def _on_notify(self, sender, data):
-        _LOGGER.debug("BLE NOTIFY received: len=%d hex=%s", len(data), bytes(data)[:40].hex())
+        _LOGGER.debug("BLE notification: %d bytes", len(data))
         self._notif_buf.append(bytes(data))
 
     def _derive_session(self, srand: bytes) -> None:
@@ -152,6 +164,10 @@ class TuyaBLELockSession:
 
     async def _send_encrypted(self, cmd: int, data: bytes, sec_flag: int, ack_sn: int = 0):
         """Build encrypted fragments and write via GATT."""
+        if self._monitor_only and (cmd, sec_flag) not in (
+            (CMD_DEVICE_INFO, SEC_LOGIN_KEY), (CMD_PAIR, SEC_SESSION_KEY)
+        ):
+            raise PermissionError('Monitoring only')
         key = self._keys.get(sec_flag)
         if sec_flag != SEC_NONE and not key:
             raise RuntimeError(
@@ -174,10 +190,10 @@ class TuyaBLELockSession:
             encrypted = ble_protocol.encrypt_frame(key, sec_flag, raw)
             writes = ble_protocol.fragment(encrypted, mtu=20, protocol_version=self._protocol_version)
         _LOGGER.debug("GATT WRITE cmd=0x%04x sec=%d frags=%d", cmd, sec_flag, len(writes))
-        for i, w in enumerate(writes):
-            _LOGGER.debug("  frag[%d]: len=%d hex=%s", i, len(w), w.hex())
+        for w in writes:
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
             await asyncio.sleep(0.05)
+        return frame.sn
 
     async def _send_recv(self, cmd: int, data: bytes, sec_flag: int, wait: float = 8.0) -> list[dict]:
         """Send command and wait for response with proper fragment reassembly."""
@@ -202,21 +218,13 @@ class TuyaBLELockSession:
             _LOGGER.debug("Got %d raw notifications for cmd=0x%04x", len(raw), cmd)
             # Reassemble and decrypt all notifications at once
             frames = parse_frames(self._keys, raw)
-            _LOGGER.debug("Parsed %d frames from %d notifications for cmd=0x%04x: %s",
-                            len(frames), len(raw), cmd,
-                            [(f["cmd"], f.get("data", b"")[:20].hex()) for f in frames])
-            if not frames and raw:
-                # We got data but couldn't decode — log reassembled payloads
-                payloads = ble_protocol.reassemble(raw)
-                for p in payloads:
-                    _LOGGER.debug(
-                        "Undecoded response: sec_flag=%d len=%d hex=%s",
-                        p[0] if p else -1, len(p), p[:40].hex(),
-                    )
+            _LOGGER.debug("Parsed %d frames for cmd=0x%04x", len(frames), cmd)
             return frames
 
     async def _handle_time_requests(self, frames: list[dict]) -> None:
         """Respond to device time sync requests."""
+        if self._monitor_only:
+            return
         for f in frames:
             cmd = f["cmd"]
             if cmd == CMD_TIME_V1:
@@ -272,10 +280,9 @@ class TuyaBLELockSession:
             return
         all_dps = []
         for f in frames:
+            if self._monitor_only and (not self.is_connected or f.get('sec_flag') != SEC_SESSION_KEY):
+                continue
             dps = self._extract_dps_from_frame(f)
-            if dps:
-                _LOGGER.debug("Extracted DPs from cmd=0x%04x: %s",
-                                f["cmd"], [(d["id"], d["raw"].hex()) for d in dps])
             all_dps.extend(dps)
         if all_dps:
             self._dp_report_callback(all_dps)
@@ -295,7 +302,78 @@ class TuyaBLELockSession:
         async with self._connect_lock:
             return await self._async_connect_inner()
 
+    async def _reconnect_once(self) -> bool:
+        """Strict FD50 diagnostic for the B208APRO. Never attempt activation."""
+        stage = 'connect'
+        self.is_connected = False
+        self._keys.pop(SEC_SESSION_KEY, None)
+        try:
+            await self.async_disconnect()
+            self._client = await establish_connection(
+                client_class=BleakClientWithServiceCache, device=self._ble_device,
+                name='tuya_ble_lock', disconnected_callback=self._on_disconnect,
+                max_attempts=2, use_services_cache=True,
+                ble_device_callback=lambda: self._ble_device,
+            )
+            _LOGGER.info('BLE check: GATT connected')
+            if self._resolve_gatt_uuids() != (WRITE_UUID, NOTIFY_UUID):
+                _LOGGER.warning('BLE check: expected FD50 characteristics missing')
+                return False
+            stage = 'subscribe'
+            self._notif_buf.clear()
+            await self._client.start_notify(NOTIFY_UUID, self._on_notify)
+            _LOGGER.info('BLE check: notifications enabled')
+            stage = 'device info'
+            info_sn = await self._send_encrypted(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
+            _LOGGER.info('BLE check: device info request sent')
+            frames = await self._monitor_reply(CMD_DEVICE_INFO)
+            info = next((f['data'] for f in frames if f['cmd'] == CMD_DEVICE_INFO
+                         and f.get('ack_sn') == info_sn
+                         and f['sec_flag'] == SEC_LOGIN_KEY and len(f['data']) >= 12), None)
+            if not info or info[5] != 1 or not self._client.is_connected:
+                _LOGGER.warning('BLE check: bound device info unconfirmed')
+                return False
+            stage = 'reauthentication'
+            self._derive_session(info[6:12])
+            payload = self._device_uuid.encode() + self._login_key + self._virtual_id
+            if len(payload) != 44:
+                return False
+            sn = await self._send_encrypted(CMD_PAIR, payload, SEC_SESSION_KEY)
+            reply = await self._monitor_reply(CMD_PAIR)
+            if not self._client.is_connected or not confirmed_reconnect(reply, sn):
+                _LOGGER.warning('BLE check: no matching positive acknowledgement')
+                return False
+            self.is_connected = True
+            _LOGGER.info('BLE check: reconnect acknowledged')
+            self._dispatch_dp_reports(reply)
+            return True
+        except Exception as exc:
+            self.is_connected = False
+            _LOGGER.warning('BLE check: stopped at %s (%s)', stage, type(exc).__name__)
+            return False
+        finally:
+            if not self.is_connected:
+                await self.async_disconnect()
+
+    async def _monitor_reply(self, command):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and self._client.is_connected:
+            await asyncio.sleep(0.15)
+            if self._notif_buf:
+                frames = parse_frames(self._keys, list(self._notif_buf))
+                if any(f['cmd'] == command for f in frames):
+                    self._notif_buf.clear()
+                    return frames
+        _LOGGER.warning('BLE check: reply missing; link active=%s', self._client.is_connected)
+        return []
+
     async def _async_connect_inner(self, max_attempts: int = 3) -> bool:
+        if self._monitor_only:
+            if self._ble_device is None:
+                return False
+            if self.is_connected and self._client and self._client.is_connected:
+                return True
+            return await self._reconnect_once()
         if self.is_connected:
             return True
 
@@ -417,7 +495,7 @@ class TuyaBLELockSession:
                 for f in frames:
                     if f["cmd"] == CMD_DEVICE_INFO and len(f["data"]) >= 12:
                         srand = f["data"][6:12]
-                        _LOGGER.debug("Device info OK, srand=%s", srand.hex())
+                        _LOGGER.debug("Device info received")
                         break
                 if srand:
                     break
@@ -547,12 +625,10 @@ class TuyaBLELockSession:
         await self._handle_time_requests(frames)
         results: list[dict] = []
         for f in frames:
-            _LOGGER.debug("Status frame: cmd=0x%04x data=%s", f["cmd"], f.get("data", b"")[:40].hex())
             results.extend(self._extract_dps_from_frame(f))
         # Collect follow-up DP reports (5s like lock_control.py)
         extra = await self._collect(timeout=5.0)
         for f in extra:
-            _LOGGER.debug("Extra frame: cmd=0x%04x data=%s", f["cmd"], f.get("data", b"")[:40].hex())
             results.extend(self._extract_dps_from_frame(f))
         self._dispatch_dp_reports(frames + extra)
         return results
@@ -593,6 +669,8 @@ class TuyaBLELockSession:
         Closely follows lock_control.py connect_and_setup() first-activation path.
         Returns (login_key, virtual_id) bytes on success.
         """
+        if self._monitor_only:
+            raise PermissionError('Monitoring only')
         auth_key_bytes = bytes.fromhex(auth_key_hex) if auth_key_hex else b""
 
         # Step 1: Device info with sec_flag=0 (unencrypted), with MTU
@@ -664,7 +742,7 @@ class TuyaBLELockSession:
                     if f["cmd"] == CMD_DEVICE_INFO and len(f["data"]) >= 12:
                         srand = f["data"][6:12]
                         bound = f["data"][5]
-                        _LOGGER.info("Device bound=%s, srand=%s", "YES" if bound else "NO", srand.hex())
+                        _LOGGER.info("Device bound=%s", bool(bound))
                         break
                 if srand:
                     break
@@ -691,8 +769,6 @@ class TuyaBLELockSession:
         pair_data = uuid_bytes + new_login_key + new_virtual_id
         pair_data = (pair_data + b"\x00" * 44)[:44]
 
-        _LOGGER.info("Pair data: uuid=%s login_key=%s virtual_id=%s",
-                      uuid_bytes.hex(), new_login_key.hex(), new_virtual_id.hex())
 
         # Build full trial key set (matches lock_control.py trial_keys)
         new_session_key = hashlib.md5(new_login_key + srand).digest()
@@ -763,13 +839,11 @@ class TuyaBLELockSession:
                 trial_keys = dict(self._keys)
                 for mi, p0 in enumerate(p_msgs):
                     sec_byte = p0[0] if p0 else -1
-                    _LOGGER.info("  msg[%d]: sec_flag=%d len=%d hex=%s",
-                                 mi, sec_byte, len(p0), p0[:40].hex())
+                    _LOGGER.debug("Message %d: %d bytes", mi, len(p0))
                     if sec_byte == 0:
                         # Unencrypted response
                         try:
                             f = ble_protocol.TuyaBleFrame.from_bytes(p0[1:])
-                            _LOGGER.info("    cmd=0x%04X data=%s", f.code, f.data.hex())
                             if f.code == CMD_PAIR and f.data and f.data[0] == 0x00:
                                 pair_success = True
                         except Exception as exc:
@@ -780,8 +854,6 @@ class TuyaBLELockSession:
                             try:
                                 raw_dec = ble_protocol.decrypt_frame(key, p0)
                                 f = ble_protocol.TuyaBleFrame.from_bytes(raw_dec)
-                                _LOGGER.info("    Decrypted: cmd=0x%04X data=%s",
-                                             f.code, f.data.hex() if f.data else "")
                                 if f.code == CMD_PAIR and f.data and f.data[0] == 0x00:
                                     pair_success = True
                             except Exception as exc:
@@ -813,7 +885,7 @@ class TuyaBLELockSession:
         if not pair_success:
             raise Exception("Pairing failed — no successful response from device")
 
-        _LOGGER.info("Pair SUCCESS! login_key=%s", new_login_key.hex())
+        _LOGGER.info("Pairing succeeded")
 
         # Update keys for the new credentials
         self._login_key = new_login_key

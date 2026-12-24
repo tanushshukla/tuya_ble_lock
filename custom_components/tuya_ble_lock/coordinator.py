@@ -93,8 +93,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     def _process_dp_reports(self, dps: list[dict]) -> None:
         """Update state from DP reports using profile's state_map."""
-        _LOGGER.debug("Processing %d DPs: %s", len(dps),
-                        [(dp["id"], dp["raw"].hex()) for dp in dps])
+        _LOGGER.debug("Processing %d DPs", len(dps))
         state_map = self._profile.get("state_map", {})
         changed = False
         for dp in dps:
@@ -333,7 +332,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             await self._async_ensure_connected()
             unlock_dp = self._get_unlock_dp()
             payload = self._build_unlock_payload(action_unlock=False)
-            _LOGGER.debug("Sending lock command (DP %d RAW, %d bytes): %s", unlock_dp, len(payload), payload.hex())
+            _LOGGER.debug("Sending lock command")
             try:
                 await self._session.async_send_dp_fire_and_forget(unlock_dp, 0, payload)
             except Exception as exc:
@@ -351,7 +350,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             await self._async_ensure_connected()
             unlock_dp = self._get_unlock_dp()
             payload = self._build_unlock_payload(action_unlock=True)
-            _LOGGER.debug("Sending unlock command (DP %d RAW, %d bytes): %s", unlock_dp, len(payload), payload.hex())
+            _LOGGER.debug("Sending unlock command")
             try:
                 await self._session.async_send_dp_fire_and_forget(unlock_dp, 0, payload)
             except Exception as exc:

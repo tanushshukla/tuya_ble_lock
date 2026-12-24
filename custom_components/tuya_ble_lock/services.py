@@ -101,6 +101,8 @@ def _get_coordinator(hass: HomeAssistant, device_id: str):
         # Direct MAC match
         mac_upper = device_id.upper()
         if mac_upper in rd.coordinators:
+            if rd.coordinators[mac_upper].profile.get('monitor_only'):
+                raise HomeAssistantError('This lock is monitoring only')
             return mac_upper, rd.coordinators[mac_upper]
 
     # Try device registry lookup
@@ -114,6 +116,8 @@ def _get_coordinator(hass: HomeAssistant, device_id: str):
                 for entry in hass.config_entries.async_entries(DOMAIN):
                     rd = getattr(entry, "runtime_data", None)
                     if rd and mac in rd.coordinators:
+                        if rd.coordinators[mac].profile.get('monitor_only'):
+                            raise HomeAssistantError('This lock is monitoring only')
                         return mac, rd.coordinators[mac]
 
     raise HomeAssistantError(

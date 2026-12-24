@@ -1,6 +1,12 @@
 {
   "config": {
     "step": {
+      "user": {"menu_options": {"monitor": "ICCSSI B208APRO (experimental monitoring)", "cloud_login": "Other locks: Tuya cloud login"}},
+      "monitor": {
+        "title": "Monitor one ICCSSI B208APRO",
+        "description": "Set up the official Tuya integration first. Wake the lock and check both identifiers in Smart Life. Authentication is experimental. No lock controls will be added.",
+        "data": {"device_id": "Virtual ID", "address": "Bluetooth address (colon-separated)", "confirm": "I verified both identifiers belong to this lock"}
+      },
       "cloud_login": {
         "title": "Tuya Cloud Credentials",
         "description": "Enter your Tuya Smart or Smart Life app credentials. These are used to fetch encryption keys for your locks. All discovered locks will be added automatically.",
@@ -20,6 +26,8 @@
       "auth_key_failed": "Could not connect to Tuya cloud. Check your credentials, country code, and region."
     },
     "abort": {
+      "manual_monitor": "Use Add Integration to select a B208APRO manually.",
+      "invalid_monitor": "Check your Tuya account, both identifiers and Bluetooth reception. The lock may already be configured.",
       "already_configured": "This lock is already configured.",
       "single_instance_allowed": "A Tuya BLE Lock hub is already configured. New locks are added automatically via Bluetooth discovery.",
       "device_added": "Lock added successfully. It will appear shortly.",

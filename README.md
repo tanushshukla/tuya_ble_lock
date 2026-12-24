@@ -1,3 +1,19 @@
+## ICCSSI B208APRO: experimental monitoring only
+
+This fork of [tkhadimullin/tuya_ble_lock](https://github.com/tkhadimullin/tuya_ble_lock) adds an opt-in profile for product `0w6ulw3t`. The upstream README lists the license as MIT.
+
+**Hardware status:** A pilot reached Bluetooth notification subscription, then disconnected during the device information request. Authentication and live reports remain unverified. Battery and last raw motor report can remain `unknown`. Refresh requests a connection and listens for reports. Neither a motor report nor a successful refresh confirms door position, handle engagement or security. Lock controls, configuration writes and credential management are disabled for this model.
+
+1. Back up Home Assistant, including private storage. This fork uses the same domain as upstream. Install only one copy. In HACS, add `https://github.com/tanushshukla/tuya_ble_lock` as a custom **Integration** repository and enable beta versions for prereleases.
+2. Keep the lock registered in Smart Life. Load Home Assistant's official Tuya integration and a connectable Bluetooth adapter or proxy. Verify the lock's Virtual ID and Bluetooth address independently. Close Smart Life and wake the keypad so Home Assistant can see its FD50 advertisement.
+3. Use **Settings → Devices & services → Add integration → Tuya BLE Lock** and choose B208APRO monitoring. Enter both identifiers and confirm. With an existing hub the monitor form opens directly. Repeat for each additional lock. A monitor-only hub does not automatically enroll other devices.
+
+Setup relies on the official integration's runtime device data, which may change. When the advertisement lacks a readable UUID, the address association relies on your confirmation. BLE credentials are stored locally. This fork removes credential sensors for all products; earlier recorder data and backups may still contain secrets. Never post unredacted logs, captures or storage files.
+
+### Upstream guide for other models
+
+The features, controls and examples below apply to other profiles. Their state estimates may be optimistic.
+
 <p align="center">
   <img src="logo.png" width="128" height="128" alt="Tuya BLE Lock icon">
 </p>
@@ -29,7 +45,7 @@ Other Tuya BLE locks in the `jtmspro` category will likely work with the default
 ### Install via HACS
 
 1. In HACS, go to **Integrations** > **Custom repositories**
-2. Add `https://github.com/tkhadimullin/tuya_ble_lock` as an **Integration**
+2. Add `https://github.com/tanushshukla/tuya_ble_lock` as an **Integration**
 3. Install "Tuya BLE Lock" and restart Home Assistant
 4. Go to **Settings > Devices & Services > Add Integration > Tuya BLE Lock**
 5. Follow the setup wizard (cloud-assisted recommended)

@@ -218,8 +218,7 @@ def parse_frames(keys: dict[int, bytes], raw_notifications: list[bytes]) -> list
             key = keys.get(sec_flag)
             if not key:
                 _LOGGER.warning(
-                    "Skipping frame with sec_flag=%d (no key). Available keys: %s. Payload[0:32]=%s",
-                    sec_flag, list(keys.keys()), payload[:32].hex(),
+                    "Skipping frame with sec_flag=%d (no key)", sec_flag,
                 )
                 continue
             try:

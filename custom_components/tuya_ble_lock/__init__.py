@@ -167,7 +167,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     for mac, dev_data in device_store.devices.items():
         ble_device = bluetooth.async_ble_device_from_address(hass, mac, connectable=True)
-        if not ble_device:
+        if not ble_device and dev_data.get('product_id') != '0w6ulw3t':
             _LOGGER.debug("BLE device %s not available at startup, skipping", mac)
             continue
 
@@ -178,13 +178,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_name = dev_data.get("name", mac)
 
         profile = await async_load_profile(hass, product_id)
+        if product_id == '0w6ulw3t' and not profile.get('monitor_only'):
+            _LOGGER.error('B208APRO monitoring profile missing; skipping device')
+            continue
         profiles[mac] = profile
 
         protocol_version = profile.get("protocol_version", 4)
         session = TuyaBLELockSession(
             hass, ble_device, login_key, virtual_id, device_uuid,
             protocol_version=protocol_version,
+            monitor_only=profile.get('monitor_only', False),
         )
+        coordinator = TuyaBLELockCoordinator(
+            hass, entry, mac, device_name, dev_data, ble_device, session, profile,
+        )
+        coordinators[mac] = coordinator
 
         # Register bluetooth callback to keep BLE device reference fresh
         # This is critical for ESPHome BLE proxy support — the callback fires
@@ -195,8 +203,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             service_info: bluetooth.BluetoothServiceInfoBleak,
             change: bluetooth.BluetoothChange,
             _session=session,
+            _coordinator=coordinator,
         ) -> None:
-            _session.set_ble_device(service_info.device)
+            if _session.set_ble_device(service_info.device):
+                entry.async_create_background_task(
+                    hass, _coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',
+                )
 
         entry.async_on_unload(
             bluetooth.async_register_callback(
@@ -207,13 +219,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         )
 
-        coordinator = TuyaBLELockCoordinator(
-            hass, entry, mac, device_name, dev_data,
-            ble_device, session, profile,
-        )
-        coordinators[mac] = coordinator
-
         # One-shot status fetch in background
+        if not ble_device:
+            continue
         entry.async_create_background_task(
             hass, coordinator.async_one_shot_status(),
             f"tuya_ble_lock_status_{mac}",

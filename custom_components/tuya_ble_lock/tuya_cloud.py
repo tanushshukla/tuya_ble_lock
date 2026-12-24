@@ -111,11 +111,11 @@ class TuyaMobileAPIAsync:
 
         url = self.base_url + "/api.json"
         headers = {"User-Agent": "TuyaSmart/7.2.8 (Android)"}
-        _LOGGER.debug("Tuya API call: action=%s postData=%s", action, params.get("postData"))
+        _LOGGER.debug("Tuya API call: %s", action)
         async with self._session.get(url, params=params, headers=headers) as resp:
             resp.raise_for_status()
             result = await resp.json()
-            _LOGGER.debug("Tuya API response: %s", result)
+            _LOGGER.debug("Tuya API success: %s", bool(result.get('success')))
             return result
 
     async def async_login(self, country_code: str, email: str, password: str) -> dict:
@@ -139,6 +139,8 @@ class TuyaMobileAPIAsync:
             self.sid = user_data.get("sid", "")
             self.ecode = user_data.get("ecode", "")
             self.uid = user_data.get("uid", "")
+        else:
+            _LOGGER.warning('Tuya mobile login rejected')
         return result
 
     async def async_get_ble_auth_key(self, device_uuid: str, device_mac: str = "") -> dict:
@@ -193,6 +195,9 @@ class TuyaMobileAPIAsync:
         """
         mac_clean = device_mac.replace(":", "").upper()
         homes_resp = await self.async_get_home_list()
+        if not homes_resp.get('success'):
+            _LOGGER.warning('Tuya home list request failed')
+            raise ValueError('home list failed')
         homes_result = homes_resp.get("result", {})
         if isinstance(homes_result, dict):
             homes_result = homes_result.get("result", [])
@@ -201,6 +206,9 @@ class TuyaMobileAPIAsync:
             if not gid:
                 continue
             devs_resp = await self.async_list_devices(gid)
+            if not devs_resp.get('success'):
+                _LOGGER.warning('Tuya device list request failed')
+                raise ValueError('device list failed')
             devs_result = devs_resp.get("result", {})
             if isinstance(devs_result, dict):
                 devs_result = devs_result.get("result", [])
@@ -271,18 +279,17 @@ async def async_fetch_auth_key(
     if device_mac:
         cloud_info = await client.async_find_device_by_mac(device_mac) or {}
         if cloud_info:
-            _LOGGER.info(
-                "Cloud device info: uuid=%s devId=%s name=%s",
-                cloud_info.get("uuid"), cloud_info.get("devId"), cloud_info.get("name"),
-            )
+            _LOGGER.info('Tuya device matched by MAC')
             if not resolved_uuid:
                 resolved_uuid = cloud_info.get("uuid", "")
 
     if not resolved_uuid:
+        _LOGGER.warning('Tuya device lookup did not resolve a UUID')
         raise Exception("Auth key fetch failed: no device UUID (BLE or cloud)")
 
     resp = await client.async_get_ble_auth_key(resolved_uuid, device_mac=device_mac)
     if not resp.get("success"):
+        _LOGGER.warning('Tuya BLE credential request failed')
         error = resp.get("errorMsg", resp.get("msg", "Auth key fetch failed"))
         raise Exception(f"Auth key fetch failed: {error}")
     result = resp.get("result", {})
@@ -293,7 +300,7 @@ async def async_fetch_auth_key(
         or ""
     )
     if not auth_key:
-        _LOGGER.warning("Auth key not found in API response. Result: %s", result)
+        _LOGGER.warning("Auth key not found in API response")
 
     return {
         "auth_key": auth_key,
