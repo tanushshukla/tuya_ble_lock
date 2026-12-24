@@ -197,6 +197,94 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assert_cleared(session)
         assert session.failure_stage == 'disconnect'
 
+    async def test_disconnect_supersedes_reconnect_during_cleanup(self):
+        session = make_session()
+        session._client = self.transport
+        self.transport.dropped = lambda source: None
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(uuid):
+            started.set()
+            await release.wait()
+
+        with patch.object(self.transport, 'stop_notify', pause), patch.object(
+            ble, 'establish_connection', wraps=self.transport.connect
+        ) as connect:
+            pending = asyncio.create_task(session.async_connect())
+            await started.wait()
+            await session.async_disconnect()
+            release.set()
+            assert not await pending
+            connect.assert_not_called()
+        self.assert_cleared(session)
+
+    async def test_legacy_concurrent_teardown(self):
+        session = ble.TuyaBLELockSession(None, DEVICE, LOGIN, VIRTUAL, UUID)
+        session._client = self.transport
+        session.is_connected = True
+        self.transport.dropped = session._on_disconnect
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(uuid):
+            started.set()
+            await release.wait()
+
+        with patch.object(self.transport, 'stop_notify', pause):
+            closing = asyncio.create_task(session.async_disconnect())
+            await started.wait()
+            try:
+                assert not session.is_connected and session._client is None
+                replacement = Transport()
+                session._client = replacement
+                session.is_connected = True
+            finally:
+                release.set()
+                await closing
+        assert session.is_connected and session._client is replacement
+        assert not self.transport.is_connected
+
+    async def test_cancel_during_stop_notify(self):
+        session = make_session()
+        assert await session.async_connect()
+        started = asyncio.Event()
+
+        async def pause(uuid):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.transport, 'stop_notify', pause):
+            closing = asyncio.create_task(session.async_disconnect())
+            await started.wait()
+            closing.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 1)
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
+
+    async def test_cancel_during_client_disconnect(self):
+        session = ble.TuyaBLELockSession(None, DEVICE, LOGIN, VIRTUAL, UUID)
+        session._client = self.transport
+        session.is_connected = True
+        self.transport.dropped = session._on_disconnect
+        disconnect = self.transport.disconnect
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause():
+            started.set()
+            await release.wait()
+            await disconnect()
+
+        with patch.object(self.transport, 'disconnect', pause):
+            closing = asyncio.create_task(session.async_disconnect())
+            await started.wait()
+            closing.cancel()
+            await asyncio.sleep(0)  # a second shutdown request during cancellation cleanup
+            closing.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await closing
+        assert not self.transport.is_connected and not session.is_connected
+
     async def test_unsupported_control(self):
         transport = self.transport
         session = make_session()

@@ -165,6 +165,8 @@ class TuyaBLELockSession:
 
     # ---------- internal helpers ----------
     def _on_disconnect(self, client):
+        if client is not self._client:
+            return
         _LOGGER.debug("BLE disconnected")
         self.is_connected = False
 
@@ -357,9 +359,12 @@ class TuyaBLELockSession:
         """Attempt only the existing bound FD50 exchange."""
         stage = 'connect'
         self.failure_stage = None
+        previous = self._detach_client()
+        generation = self._generation
         try:
-            await self.async_disconnect()
-            generation = self._generation
+            await self._close_client(previous)
+            if generation != self._generation:
+                raise ConnectionError
 
             def disconnected(source):
                 if generation == self._generation and source is self._client:
@@ -678,21 +683,36 @@ class TuyaBLELockSession:
         _LOGGER.info("BLE session established with %s", self._ble_device.address)
         return True
 
-    async def async_disconnect(self) -> None:
+    def _detach_client(self) -> BleakClient | None:
+        """Retire the current connection atomically before any cleanup awaits."""
         if self._monitor_only:
             self._invalidate_monitor()
-        client, self._client = self._client, None
-        if client:
-            try:
-                await client.stop_notify(self._notify_uuid)
-            except Exception:
-                pass
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-        if not self._monitor_only:
+        else:
             self.is_connected = False
+        client, self._client = self._client, None
+        return client
+
+    async def _close_client(self, client: BleakClient | None) -> None:
+        if client is None:
+            return
+        try:
+            await client.stop_notify(self._notify_uuid)
+        except Exception:
+            pass
+        finally:
+            # Cancellation may interrupt unsubscribe, but must not strand the link.
+            closing = asyncio.gather(client.disconnect(), return_exceptions=True)
+            cancelled = None
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if cancelled is not None:
+                raise cancelled
+
+    async def async_disconnect(self) -> None:
+        await self._close_client(self._detach_client())
 
     def _build_dp_payload(self, dp_id: int, dp_type: int, value: bytes) -> tuple[int, bytes]:
         """Build DP write command + payload for the correct protocol version.
