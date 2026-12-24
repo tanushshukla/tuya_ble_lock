@@ -44,6 +44,8 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 _REPLY_TIMEOUT = 6.0
+_CLOSE_TIMEOUT = 2.0  # per transport operation
+_REPORT_TIMEOUT = 6.0  # maximum lifetime of an incomplete passive frame
 
 
 def confirmed_reconnect(frames, request_sn):
@@ -97,6 +99,9 @@ class TuyaBLELockSession:
             self._keys[SEC_AUTH_KEY] = auth_key
         self._session_key: bytes | None = None
         self._notif_buf: list[bytes] = []
+        self._report_parts: list[bytes] = []
+        self._report_remaining = 0
+        self._report_timer: asyncio.TimerHandle | None = None
         self.is_connected = False
         self._lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
@@ -346,12 +351,42 @@ class TuyaBLELockSession:
         """No directional payload or acceptance contract is verified yet."""
         return False
 
+    def _discard_report(self) -> None:
+        if self._report_timer:
+            self._report_timer.cancel()
+            self._report_timer = None
+        self._report_parts.clear()
+        self._report_remaining = 0
+
+    def _monitor_fragment(self, part: bytes) -> None:
+        """Expose only complete, ordered monitor frames to either drain."""
+        seq, pos = ble_protocol.decode_varint(part)
+        if seq == 0:
+            self._discard_report()
+            size, pos = ble_protocol.decode_varint(part, pos)
+            if not 0 < size <= 65536 or pos >= len(part) or part[pos] >> 4 != self._protocol_version:
+                return
+            pos += 1
+            if part[pos:pos + 1] != bytes([SEC_SESSION_KEY]):
+                return
+            self._report_remaining = size
+            self._report_timer = asyncio.get_running_loop().call_later(_REPORT_TIMEOUT, self._discard_report)
+        if seq != len(self._report_parts) or not 0 < len(part) - pos <= self._report_remaining:
+            self._discard_report()
+            return
+        self._report_parts.append(part)
+        self._report_remaining -= len(part) - pos
+        if not self._report_remaining:
+            self._notif_buf.extend(self._report_parts)
+            self._discard_report()
+
     def _invalidate_monitor(self) -> None:
         self._generation += 1
         self.is_connected = False
         self._session_key = None
         self._keys.pop(SEC_SESSION_KEY, None)
         self._keys.pop(SEC_AUTH_SESSION, None)
+        self._discard_report()
         self._notif_buf.clear()
         self._capabilities = Capabilities()
 
@@ -385,7 +420,10 @@ class TuyaBLELockSession:
 
             def notified(sender, data):
                 if active():
-                    self._notif_buf.append(bytes(data))
+                    if self.is_connected:
+                        self._monitor_fragment(bytes(data))
+                    else:
+                        self._notif_buf.append(bytes(data))
 
             if not active() or client.address.upper() != self._address:
                 raise ConnectionError
@@ -412,6 +450,10 @@ class TuyaBLELockSession:
             )
             if not self._capabilities.allows('ble', 'read'):
                 raise PermissionError
+            # Reports may already follow the pair reply in the same BLE burst.
+            pending, self._notif_buf = self._notif_buf, []
+            for part in pending:
+                self._monitor_fragment(part)
             self.is_connected = True
             return True
         except asyncio.CancelledError:
@@ -692,24 +734,41 @@ class TuyaBLELockSession:
         client, self._client = self._client, None
         return client
 
+    @staticmethod
+    async def _close_stage(operation, *, finish_on_cancel=False) -> None:
+        """Bound the wait even if a transport suppresses cancellation."""
+        async def attempt():
+            try:
+                await operation
+            except Exception:
+                pass
+
+        task = asyncio.create_task(attempt())
+        deadline = asyncio.get_running_loop().time() + _CLOSE_TIMEOUT
+        cancelled = None
+        while not task.done():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                task.cancel()
+                break
+            try:
+                await asyncio.wait([task], timeout=remaining)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                if not finish_on_cancel:
+                    task.cancel()
+                    break
+        if cancelled is not None:
+            raise cancelled
+
     async def _close_client(self, client: BleakClient | None) -> None:
         if client is None:
             return
         try:
-            await client.stop_notify(self._notify_uuid)
-        except Exception:
-            pass
+            await self._close_stage(client.stop_notify(self._notify_uuid))
         finally:
             # Cancellation may interrupt unsubscribe, but must not strand the link.
-            closing = asyncio.gather(client.disconnect(), return_exceptions=True)
-            cancelled = None
-            while not closing.done():
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError as exc:
-                    cancelled = exc
-            if cancelled is not None:
-                raise cancelled
+            await self._close_stage(client.disconnect(), finish_on_cancel=True)
 
     async def async_disconnect(self) -> None:
         await self._close_client(self._detach_client())

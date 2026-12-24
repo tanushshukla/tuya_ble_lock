@@ -6,6 +6,7 @@ Per-device BLE credentials are stored in a separate DeviceStore.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -168,14 +169,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     profiles: dict[str, dict] = {}
 
     for mac, dev_data in device_store.devices.items():
+        try:
+            if not isinstance(dev_data, dict):
+                raise TypeError
+            login_key = bytes.fromhex(dev_data.get('login_key', ''))
+            virtual_id = bytes.fromhex(dev_data.get('virtual_id', ''))
+            device_uuid = dev_data.get('uuid', '')
+            if dev_data.get('product_id') == '0w6ulw3t' and (
+                not isinstance(device_uuid, str) or len(device_uuid) != 16 or not device_uuid.isascii()
+                or len(login_key) != 6 or len(virtual_id) != 22 or not virtual_id.rstrip(b'\0')
+                or login_key.hex() != dev_data['login_key']
+                or virtual_id.hex() != dev_data['virtual_id']
+            ):
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            _LOGGER.warning('Skipping device with invalid stored credentials')
+            continue
         ble_device = bluetooth.async_ble_device_from_address(hass, mac, connectable=True)
         if not ble_device and dev_data.get('product_id') != '0w6ulw3t':
             _LOGGER.debug("BLE device %s not available at startup, skipping", mac)
             continue
 
-        login_key = bytes.fromhex(dev_data.get("login_key", ""))
-        virtual_id = bytes.fromhex(dev_data.get("virtual_id", ""))
-        device_uuid = dev_data.get("uuid", "")
         product_id = dev_data.get("product_id")
         device_name = dev_data.get("name", mac)
 
@@ -260,9 +274,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Block new work on every lock before waiting for any one connection.
     for coordinator in data.coordinators.values():
         coordinator._stopping = True
-    for coordinator in data.coordinators.values():
-        if hasattr(coordinator, 'async_shutdown'):
-            await coordinator.async_shutdown()
-        else:
-            await coordinator._session.async_disconnect()
+    await asyncio.gather(*(
+        coordinator.async_shutdown() if hasattr(coordinator, 'async_shutdown')
+        else coordinator._session.async_disconnect()
+        for coordinator in data.coordinators.values()
+    ))
     return await hass.config_entries.async_unload_platforms(entry, data.platforms)

@@ -1,15 +1,17 @@
 """Exercise the beta hub store in disposable Home Assistant registries."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import MappingProxyType
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant import bootstrap, config_entries, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr
 
 from custom_components import tuya_ble_lock as hub
 from custom_components.tuya_ble_lock.ble_session import TuyaBLELockSession
@@ -27,21 +29,21 @@ def original_ids(hass):
 
 
 @asynccontextmanager
-async def installation(path, record=BETA):
+async def installation(path, record=BETA, extra=None):
+    # Frozen 5c9fdd6 storage contract, independent of candidate DeviceStore.
+    records = {**(extra or {}), MAC: record}
+    store = path / '.storage' / 'tuya_ble_lock_devices'
+    store.parent.mkdir(exist_ok=True)
+    fixture = {'version': 1, 'minor_version': 1, 'key': 'tuya_ble_lock_devices',
+               'data': {'devices': records}}
+    store.write_text(json.dumps(fixture))
     hass = HomeAssistant(str(path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
     hass.config_entries = config_entries.ConfigEntries(hass, {})
     await bootstrap.async_load_base_functionality(hass)
     integration = await loader.async_get_integration(hass, hub.DOMAIN)
-    store = hub.DeviceStore(hass)
-    await store.async_load()
-    await store.async_add_device(MAC, record)
     registry = er.async_get(hass)
-    for key, domain in ORIGINAL.items():
-        registry.async_get_or_create(domain, hub.DOMAIN, f'{MAC}_{key}',
-                                     suggested_object_id=f'beta_{key}')
-    before_ids = original_ids(hass)
     entry = config_entries.ConfigEntry(
         domain=hub.DOMAIN, title='Offline', version=2, minor_version=1,
         data={'monitor_hub': True}, options={}, source='user',
@@ -63,25 +65,66 @@ async def installation(path, record=BETA):
           patch.object(TuyaBLELockSession, '_send_encrypted', capture),
           patch.object(TuyaBLELockSession, 'async_control', capture),
           patch.object(hub.SharingAdapter, 'async_control', capture)):
-        await hass.config_entries.async_add(entry)
+        with patch.object(config_entries.ConfigEntries, 'async_setup', AsyncMock()):
+            await hass.config_entries.async_add(entry)
+        devices = dr.async_get(hass)
+        parent = devices.async_get_or_create(config_entry_id=entry.entry_id,
+                                            identifiers={(hub.DOMAIN, entry.entry_id)})
+        lock = devices.async_get_or_create(config_entry_id=entry.entry_id,
+                                          identifiers={(hub.DOMAIN, MAC)},
+                                          via_device_id=parent.id)
+        rows = {}
+        for key, domain in ORIGINAL.items():
+            row = registry.async_get_or_create(domain, hub.DOMAIN, f'{MAC}_{key}',
+                                               config_entry=entry, device_id=lock.id,
+                                               suggested_object_id=f'beta_{key}')
+            rows[row.entity_id] = row.id
+
+        async def check_beta():
+            assert entry.runtime_data.device_store.devices == records
+            assert json.loads(await asyncio.to_thread(store.read_text)) == fixture
+            hub_device = devices.async_get(parent.id)
+            device = devices.async_get(lock.id)
+            assert (hub.DOMAIN, entry.entry_id) in hub_device.identifiers
+            assert (hub.DOMAIN, MAC) in device.identifiers and device.via_device_id == parent.id
+            assert device.config_entry_id == hub_device.config_entry_id == entry.entry_id
+            assert set(original_ids(hass).values()) == set(rows)
+            for entity_id, row_id in rows.items():
+                current = registry.async_get(entity_id)
+                assert current.id == row_id and current.device_id == lock.id
+                assert current.config_entry_id == entry.entry_id
+                assert hass.states.get(entity_id) is not None
+
+        await hass.config_entries.async_setup(entry.entry_id)
         try:
             assert entry.state == config_entries.ConfigEntryState.LOADED
             assert not hass.config_entries.async_entries('tuya')
             assert set(entry.runtime_data.coordinators) == {MAC}
-            assert entry.runtime_data.device_store.devices == {MAC: record}
             assert len(callbacks) == 1
-            after_ids = original_ids(hass)
-            assert before_ids == after_ids
-            for entity_id in after_ids.values():
-                assert registry.async_get(entity_id).config_entry_id == entry.entry_id
-                assert hass.states.get(entity_id) is not None
+            await check_beta()
             yield hass, entry, callbacks, writes
+            await check_beta()
         finally:
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()
             await hass.async_stop(force=True)
             assert not callbacks
             assert writes == []
+
+
+def test_bad_credentials_do_not_prevent_healthy_setup(tmp_path, caplog):
+    bad = {'02:00:00:00:00:07': dict(BETA, login_key='invalid-secret'),
+           '02:00:00:00:00:08': dict(BETA, virtual_id=None),
+           '02:00:00:00:00:09': dict(BETA, login_key='aa')}
+
+    async def run():
+        async with installation(tmp_path, extra=bad) as (hass, entry, _, _):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            assert set(entry.runtime_data.coordinators) == {MAC}
+            logs = [r.getMessage() for r in caplog.records if r.name == hub.__name__]
+            assert logs.count('Skipping device with invalid stored credentials') == 6
+            assert all(secret not in str(logs) for secret in (*bad, 'invalid-secret', BETA['uuid']))
+    asyncio.run(run())
 
 
 def test_beta_upgrade_preserves_entities(tmp_path):

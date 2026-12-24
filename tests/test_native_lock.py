@@ -37,6 +37,9 @@ async def installation(tmp_path, *, grants=('lock', 'unlock'), product='0w6ulw3t
     cloud.subscribe = Mock(return_value=lambda: None)
     cloud.close = Mock(return_value=None)
     record = {'name': 'Fixture', 'product_id': product, 'tuya_entry_id': 'fixture'}
+    if product == '0w6ulw3t':
+        record.update(uuid='synthetic-uuid01', login_key=b'sample'.hex(),
+                      virtual_id=b'offline'.ljust(22, b'\0').hex())
     store = NS(devices={MAC: record}, async_load=AsyncMock())
     with (patch.object(integration, 'dependencies', []),
           patch.object(hub, 'DeviceStore', return_value=store),

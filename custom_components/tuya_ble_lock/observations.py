@@ -46,12 +46,15 @@ class Evidence:
             if seen is None:
                 # Even a first undated report prevents a delayed observation
                 # from establishing state. Never use receipt time as event time.
+                self._require_newer[key] = max(received, self._require_newer.get(key, received))
                 if previous and value == previous.value:
                     return False
-                self._require_newer[key] = max(received, self._require_newer.get(key, received))
                 return self._reports.pop(key, None) is not None
             if key in self._require_newer:
                 if seen <= self._require_newer[key]:
+                    if previous and seen >= previous.observed_at and value != previous.value:
+                        del self._reports[key]
+                        return True
                     return False
                 del self._require_newer[key]
             if previous:

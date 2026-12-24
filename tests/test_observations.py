@@ -52,6 +52,19 @@ def test_undated_report_cannot_be_superseded_by_older_event():
     assert evidence.locked(now) is None
 
 
+def test_agreeing_undated_report_preserves_ordering_barrier():
+    evidence = Evidence('test', ttl)
+    assert evidence.accept(report(observed=now - timedelta(seconds=2)))
+    assert not evidence.accept(report(True, None, source='tuya'))
+    assert evidence.locked(now) is True
+    assert evidence.accept(report(False, now - timedelta(seconds=1)))
+    assert evidence.locked(now) is None
+    assert not evidence.accept(report())
+    later = now + timedelta(seconds=1)
+    assert evidence.accept(Observation('test', 'ble', 'mechanism', False, later, later))
+    assert evidence.locked(later) is False
+
+
 def test_restart():
     evidence = Evidence('test', ttl)
     evidence.accept(report())

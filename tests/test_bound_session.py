@@ -3,11 +3,14 @@ import asyncio
 import hashlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from custom_components.tuya_ble_lock import ble_protocol as wire, ble_session as ble
+from custom_components.tuya_ble_lock import async_unload_entry
+from custom_components.tuya_ble_lock import coordinator as coordinator_module
+from custom_components.tuya_ble_lock.coordinator import TuyaBLELockCoordinator
 from custom_components.tuya_ble_lock.const import (
-    CMD_DEVICE_INFO, CMD_PAIR, NOTIFY_UUID, SEC_LOGIN_KEY, SEC_SESSION_KEY,
+    CMD_DEVICE_INFO, CMD_DP_REPORT_V4, CMD_PAIR, NOTIFY_UUID, SEC_LOGIN_KEY, SEC_SESSION_KEY,
     SERVICE_UUID, WRITE_UUID,
 )
 from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
@@ -284,6 +287,91 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await closing
         assert not self.transport.is_connected and not session.is_connected
+
+    def coordinator(self, session, mac=MAC):
+        hass = SimpleNamespace(loop=asyncio.get_running_loop(), bus=Mock(),
+                               config_entries=SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True)))
+        entry = SimpleNamespace(async_on_unload=Mock(), pref_disable_polling=True)
+        return TuyaBLELockCoordinator(hass, entry, mac, 'fixture', {}, None, session, session._profile)
+
+    async def test_stalled_teardown_does_not_block_hub(self):
+        first, second = make_session(), make_session()
+        assert await first.async_connect()
+        healthy = Transport()
+        second._client = healthy
+        second.is_connected = True
+        healthy.dropped = lambda source: None
+        started, release = [], asyncio.Event()
+
+        async def stall(*args):
+            self.assert_cleared(first)
+            started.append('stop' if args else 'disconnect')
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()  # the backend can ignore cancellation
+
+        first._client.stop_notify = first._client.disconnect = stall
+        a, b = self.coordinator(first), self.coordinator(second, '02:00:00:00:00:02')
+        entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinators={a.mac: a, b.mac: b}, platforms=[]))
+        with patch.object(ble, '_CLOSE_TIMEOUT', 0.02):
+            unload = asyncio.create_task(async_unload_entry(a.hass, entry))
+            try:
+                done, _ = await asyncio.wait([unload], timeout=0.5)
+                assert done and unload.result()
+                assert started == ['stop', 'disconnect'] and not healthy.is_connected
+                self.assert_cleared(first)
+            finally:
+                release.set()
+                unload.cancel()
+                await asyncio.gather(unload, return_exceptions=True)
+
+    def report_parts(self):
+        data = bytes(5) + b'\x80\x00\x08\x02\x00\x01\x32'
+        frame = wire.TuyaBleFrame(10, 0, CMD_DP_REPORT_V4, data)
+        return wire.fragment(wire.encrypt_frame(self.transport.keys[SEC_SESSION_KEY],
+                                                SEC_SESSION_KEY, frame.to_bytes()))
+
+    async def test_report_crosses_collection_and_listener_drains(self):
+        session = make_session()
+        assert await session.async_connect()
+        coordinator = self.coordinator(session)
+        parts = self.report_parts()
+        self.transport.notify(None, parts[0])
+        assert not await session._collect(0)
+        remaining = iter(parts[1:])
+
+        async def tick(delay):
+            part = next(remaining, None)
+            if part is None:
+                await session.async_disconnect()
+            else:
+                self.transport.notify(None, part)
+
+        with patch.object(coordinator_module, 'asyncio', SimpleNamespace(sleep=tick)):
+            await coordinator._notification_listener()
+        assert coordinator.state['battery_percent'] == 50
+        await coordinator.async_shutdown()
+
+    async def test_incomplete_reports_expire_and_cannot_cross_generations(self):
+        session = make_session()
+        assert await session.async_connect()
+        parts = self.report_parts()
+        for reconnect in (False, True):
+            with patch.object(ble, '_REPORT_TIMEOUT', 10 if reconnect else 0.01):
+                self.transport.notify(None, parts[0])
+                assert not await session._collect(0)
+                if reconnect:
+                    await session.async_disconnect()
+                    assert await session.async_connect()
+                else:
+                    await asyncio.sleep(0.02)
+                for part in parts[1:]:
+                    self.transport.notify(None, part)
+                assert not await session._collect(0)
+        for part in parts:
+            self.transport.notify(None, part)
+        assert len(await session._collect(0)) == 1
 
     async def test_unsupported_control(self):
         transport = self.transport

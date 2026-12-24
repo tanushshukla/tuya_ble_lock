@@ -84,8 +84,9 @@ entity remains absent. The refresh button requests monitoring only.
 
 Separate Home Assistant Core 2026.12.3 processes loaded local Git archives of
 the beta monitoring source (`5c9fdd6`) and candidate (`bb2b89c`) against the
-same disposable configuration. No local tag was available to verify the beta
-archive against a published release. HACS was absent; its download, install,
+same disposable configuration. The controller confirmed that
+`git ls-remote origin refs/tags/v0.2.0-beta.1` points to `5c9fdd6`.
+HACS was absent; its download, install,
 upgrade and rollback paths remain untested.
 
 | Source and configuration | Registry entries | Active entities |
