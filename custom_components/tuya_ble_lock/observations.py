@@ -67,11 +67,19 @@ class Evidence:
             maximum = 100 if key == 'battery_percent' else 1
             if type(value) is not int or not 0 <= value <= maximum:
                 return False
-            if previous and previous.observed_at is not None:
-                if seen is None or seen <= previous.observed_at:
+            if previous and seen is not None:
+                # An undated reading sets a receipt barrier for delayed events.
+                if seen <= (previous.observed_at or previous.received_at):
                     return False
-            elif previous and seen is None and previous.value == value:
-                return False
+            elif previous:
+                # Last reports can resume in receipt order without claiming
+                # that receipt time establishes physical state.
+                if received <= previous.received_at:
+                    return False
+                if previous.value == value:
+                    # Retain the ordering barrier without publishing a duplicate.
+                    self._reports[key] = report
+                    return False
         else:
             return False
         self._reports[key] = report

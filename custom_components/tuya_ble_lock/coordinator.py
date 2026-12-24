@@ -63,6 +63,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._keepalive_task: asyncio.Task | None = None
         self._last_connect_failure: float = 0.0  # monotonic timestamp
         self._stopping: bool = False
+        self._closed = False
 
         # Listen for HA shutdown to cancel background tasks
         entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._on_ha_stop))
@@ -266,7 +267,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         return self._persistent_connection
 
     async def _on_ha_stop(self, event) -> None:
-        """Cancel background tasks on HA shutdown."""
+        """Close the session on HA shutdown as well as entry unload."""
+        await self.async_shutdown()
+
+    async def async_shutdown(self) -> None:
+        """Drain in-flight work before the final disconnect, once per entry."""
         self._stopping = True
         self._persistent_connection = False
         if self._keepalive_task and not self._keepalive_task.done():
@@ -278,13 +283,17 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         if self._listener_task and not self._listener_task.done():
             self._listener_task.cancel()
 
-    async def async_shutdown(self) -> None:
-        """HA registers this hook with the config entry on construction."""
-        await self._on_ha_stop(None)
-        await super().async_shutdown()
+        async with self._op_lock:
+            if self._closed:
+                return
+            await super().async_shutdown()
+            await self._session.async_disconnect()
+            self._closed = True
 
     async def async_set_persistent_connection(self, enabled: bool) -> None:
         """Enable or disable persistent BLE connection."""
+        if self._stopping:
+            return
         self._persistent_connection = enabled
         if enabled:
             # Cancel any pending idle disconnect
@@ -364,11 +373,16 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     async def async_one_shot_status(self) -> None:
         """Single-attempt status fetch at startup. No retries."""
         async with self._op_lock:
+            if self._stopping:
+                return
+            reused = self._monitor and self._session.authenticated
             try:
                 if not await self._session.async_connect_single_attempt():
                     _LOGGER.debug("One-shot status: lock not responding, skipping")
                     return
-                self._publish_transport(contact=True)
+                if self._stopping:
+                    return
+                self._publish_transport(contact=not reused)
                 await self._fetch_status()
                 self._reset_idle_timer()
             except Exception as exc:
@@ -388,6 +402,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             )
             return self.state
         async with self._op_lock:
+            if self._stopping:
+                return self.state
             try:
                 await self._async_ensure_connected()
                 await self._fetch_status()
@@ -399,6 +415,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         return self.state
 
     async def _async_ensure_connected(self) -> None:
+        if self._stopping:
+            raise UpdateFailed('Coordinator stopping')
         if not self._session.is_connected:
             try:
                 if not await self._session.async_connect():
@@ -406,6 +424,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     raise UpdateFailed("BLE connection to lock failed")
             finally:
                 self._publish_transport(contact=True)
+            if self._stopping:
+                raise UpdateFailed('Coordinator stopping')
 
     def _build_unlock_payload(self, action_unlock: bool) -> bytes:
         """Build unlock/lock DP RAW payload.

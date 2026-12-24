@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
+from custom_components.tuya_ble_lock import async_unload_entry
 from custom_components.tuya_ble_lock.coordinator import TuyaBLELockCoordinator
 from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
 from custom_components.tuya_ble_lock.sensor import async_setup_entry
@@ -66,6 +67,28 @@ def test_motor_is_not_lock_state():
     assert evidence.locked(now) is None
 
 
+def test_mixed_report_ordering():
+    for key in ('battery_percent', 'motor_report'):
+        evidence = Evidence('test')
+        def reading(value, observed, minutes):
+            return Observation('test', 'ble', key, value, observed, now + timedelta(minutes=minutes))
+
+        assert evidence.accept(reading(0, None, 0))
+        assert not evidence.accept(reading(1, now - timedelta(hours=1), 1))
+        assert not evidence.accept(reading(1, now, 1))
+        assert evidence.value(key, now + ttl) == 0
+        assert evidence.accept(reading(1, now + ttl, 2))
+        assert not evidence.accept(reading(0, None, 2))
+        assert evidence.accept(reading(0, None, 3))
+        assert not evidence.accept(reading(1, now + timedelta(minutes=2), 4))
+        assert evidence.value(key, now + timedelta(minutes=4)) == 0
+        assert not evidence.accept(reading(0, None, 5))
+        assert not evidence.accept(reading(1, now + timedelta(minutes=4), 6))
+        assert evidence.accept(reading(1, now + timedelta(minutes=7), 7))
+        assert not evidence.accept(reading(1, None, 9))
+        assert not evidence.accept(reading(0, now + timedelta(minutes=8), 10))
+
+
 def test_ack_only():
     evidence = Evidence('test', ttl)
     evidence.accept(report('accepted', field='command_outcome'))
@@ -88,7 +111,8 @@ def monitor():
     entry = NS(async_on_unload=Mock(), pref_disable_polling=True)
     session = NS(authenticated=False, is_connected=False, failure_stage='device info',
                  set_dp_report_callback=Mock(), async_connect_single_attempt=AsyncMock(return_value=False),
-                 _collect=AsyncMock(return_value=[]), _dispatch_dp_reports=Mock())
+                 async_disconnect=AsyncMock(), _collect=AsyncMock(return_value=[]),
+                 _dispatch_dp_reports=Mock())
     coordinator = TuyaBLELockCoordinator(hass, entry, 'test', 'fixture', {}, None,
                                          session, _load_profile_sync('0w6ulw3t'))
     entry.runtime_data = NS(coordinators={'test': coordinator})
@@ -111,12 +135,17 @@ def test_diagnostics_and_redaction(caplog):
         dps = [{'id': 8, 'raw': b'\x32'}, {'id': 47, 'raw': b'\x01'}]
         c._process_dp_reports(dps)
         assert c.state['battery_percent'] is None
-        session.authenticated = session.is_connected = True
-        session.failure_stage = None
-        session.async_connect_single_attempt.return_value = True
+        async def authenticate():
+            session.authenticated = session.is_connected = True
+            session.failure_stage = None
+            return True
+        session.async_connect_single_attempt.side_effect = authenticate
         await c.async_one_shot_status()
         assert updates[-1]['test_ble_transport'] == 'authenticated'
         assert updates[-1]['test_last_contact'].tzinfo is UTC
+        contact = updates[-1]['test_last_contact']
+        await c.async_one_shot_status()
+        assert updates[-1]['test_last_contact'] == contact
         c._process_dp_reports(dps)
         c._process_dp_reports([{'id': 8, 'raw': b'\xff'}, {'id': 47, 'raw': b'\x02'}])
         c.on_tuya_report({'target': 'test', 'mechanism': True, 'battery_percent': 80,
@@ -138,6 +167,51 @@ def test_diagnostics_and_redaction(caplog):
         assert 'private-fixture' not in repr(updates) + caplog.text
         await c.async_shutdown()
         assert c._idle_timer.cancelled()
+    asyncio.run(run())
+
+
+def test_entry_unload_waits_for_connection_and_blocks_queued_operations():
+    async def run():
+        for startup_first in (True, False):
+            c, session, entry = monitor()
+            c.hass.config_entries = NS(async_unload_platforms=AsyncMock(return_value=True))
+            entry.runtime_data.platforms = ['sensor']
+            entered, release = asyncio.Event(), asyncio.Event()
+            calls = []
+
+            async def connect():
+                calls.append('connect')
+                entered.set()
+                await release.wait()
+                session.authenticated = session.is_connected = True
+                return True
+
+            async def disconnect():
+                calls.append('disconnect')
+                session.authenticated = session.is_connected = False
+
+            session.async_connect_single_attempt = session.async_connect = connect
+            session.async_disconnect = disconnect
+            c._last_connect_failure = float('-inf')
+            first = c.async_one_shot_status if startup_first else c._async_update_data
+            active = asyncio.create_task(first())
+            await asyncio.wait_for(entered.wait(), 1)
+            startup = asyncio.create_task(c.async_one_shot_status())
+            poll = asyncio.create_task(c._async_update_data())
+            unload = asyncio.create_task(async_unload_entry(c.hass, entry))
+            await asyncio.sleep(0)
+            assert c._stopping
+            assert calls == ['connect']
+            release.set()
+            await asyncio.wait_for(asyncio.gather(active, startup, poll, unload), 1)
+            assert unload.result() is True
+            await c.async_one_shot_status()
+            await c._async_update_data()
+            await c.async_shutdown()  # HA also invokes the registered cleanup hook
+            assert calls == ['connect', 'disconnect']
+            assert not session.is_connected
+            session._collect.assert_not_awaited()
+            assert c._listener_task is c._idle_timer is None
     asyncio.run(run())
 
 
