@@ -30,7 +30,7 @@ def original_ids(hass):
 
 
 @asynccontextmanager
-async def installation(path, record=BETA, extra=None, valid=(MAC,), device=None):
+async def installation(path, record=BETA, extra=None, valid=(MAC,), device=None, replay=()):
     # Frozen 5c9fdd6 storage contract, independent of candidate DeviceStore.
     records = {**(extra or {}), MAC: record}
     store = path / '.storage' / 'tuya_ble_lock_devices'
@@ -55,6 +55,8 @@ async def installation(path, record=BETA, extra=None, valid=(MAC,), device=None)
 
     def register(hass, callback, matcher, mode):
         callbacks.add(callback)
+        for info in replay:
+            callback(info, None)
         return lambda: callbacks.remove(callback)
 
     async def capture(*args, **kwargs):
@@ -170,10 +172,63 @@ def test_cached_v2_support_preserves_selected_route(tmp_path):
                                service_data={SERVICE_UUID: b'\x49\x04\0\x08'})
         with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=info),
               patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt):
-            async with installation(tmp_path, device=device) as (hass, entry, _, _):
+            async with installation(tmp_path, device=device, replay=[info]) as (hass, entry, callbacks, _):
                 await hass.async_block_till_done(wait_background_tasks=True)
                 attempt.assert_awaited_once()
-                assert entry.runtime_data.coordinators[MAC]._session._ble_device is device
+                session = entry.runtime_data.coordinators[MAC]._session
+                assert session._ble_device is device
+                callback, = callbacks
+                callback(info, None)
+                assert session._ble_device is info.device
+                attempt.assert_awaited_once()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_registration_replay_and_late_discovery(tmp_path, enabled):
+    async def run():
+        info = SimpleNamespace(device=SimpleNamespace(address=MAC), connectable=True, address=MAC,
+                               service_data={SERVICE_UUID: b'\x49\x0c\0\x08' if enabled else b'\x49\x04\0\x08'})
+        device = SimpleNamespace(address=MAC) if enabled else None
+        with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=None),
+              patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt):
+            async with installation(tmp_path, device=device, replay=[info]) as (hass, entry, _, _):
+                await hass.async_block_till_done(wait_background_tasks=True)
+                coordinator = entry.runtime_data.coordinators[MAC]
+                if enabled:
+                    assert coordinator.state['failure_stage'] == 'security v2 required'
+                    attempt.assert_not_called()
+                else:
+                    assert coordinator._session._ble_device is info.device
+                    attempt.assert_awaited_once()
+    asyncio.run(run())
+
+
+def test_replay_and_live_discovery_are_per_lock(tmp_path):
+    async def run():
+        other = '02:00:00:00:00:07'
+
+        def advertisement(address, flags):
+            return SimpleNamespace(device=SimpleNamespace(address=address), connectable=True, address=address,
+                                   service_data={SERVICE_UUID: bytes([0x49, flags, 0, 8])})
+
+        history = [advertisement(MAC, 4), advertisement(MAC, 12)]
+        with patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt:
+            async with installation(tmp_path, extra={other: BETA}, valid=(MAC, other),
+                                    replay=history) as (hass, entry, callbacks, _):
+                await hass.async_block_till_done(wait_background_tasks=True)
+                attempt.assert_not_called()
+                first = entry.runtime_data.coordinators[MAC]._session
+                second = entry.runtime_data.coordinators[other]._session
+                assert first.requires_v2 and not second.requires_v2
+                assert second._ble_device is None
+                live = advertisement(other, 4)
+                for callback in callbacks:
+                    callback(live, None)
+                await hass.async_block_till_done(wait_background_tasks=True)
+                attempt.assert_awaited_once()
+                assert second._ble_device is live.device
+                assert first._ble_device is history[0].device
     asyncio.run(run())
 
 

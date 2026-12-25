@@ -58,6 +58,18 @@ class DeviceAlreadyBoundError(Exception):
     """Raised when device is already bound and needs existing credentials or factory reset."""
 
 
+class _MonitorClient(BleakClientWithServiceCache):
+    """Limit the connector's independent transient-error retries to one backend call."""
+
+    _attempted = False
+
+    async def connect(self, **kwargs) -> None:
+        if self._attempted:
+            raise RuntimeError('Monitor connection already attempted')
+        self._attempted = True
+        await super().connect(**kwargs)
+
+
 class TuyaBLELockSession:
     """Manage a BLE connection and protocol state with a Tuya lock."""
 
@@ -243,6 +255,9 @@ class TuyaBLELockSession:
                                        or not self._client.is_connected):
                 raise ConnectionError
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
+            if self._monitor_only and asyncio.current_task().cancelling():
+                # A backend may consume cancellation while completing a fragment.
+                raise asyncio.CancelledError
             await asyncio.sleep(0.05)
         return frame.sn
 
@@ -418,10 +433,17 @@ class TuyaBLELockSession:
                 done, _ = await asyncio.wait([task], timeout=timeout)
                 if not done:
                     raise TimeoutError
-            return await task
+            result = await task
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            return result
         except asyncio.CancelledError:
             if self._requires_v2 and not asyncio.current_task().cancelling():
                 raise ConnectionError from None
+            raise
+        except Exception:
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError from None
             raise
         finally:
             self._pending_monitor_io = None
@@ -445,13 +467,18 @@ class TuyaBLELockSession:
                     self.failure_stage = 'disconnect'
                     self._invalidate_monitor()
 
-            client = await self._monitor_io(establish_connection(
-                client_class=BleakClientWithServiceCache, device=self._ble_device,
-                name='tuya_ble_lock', disconnected_callback=disconnected,
-                max_attempts=1, use_services_cache=True,
-                ble_device_callback=lambda: self._ble_device,
-            ))
-            self._client = client
+            async def connect():
+                # Take ownership in the child before cancellation can interrupt
+                # the parent's await. The reconnect finally block owns cleanup.
+                self._client = await establish_connection(
+                    client_class=_MonitorClient, device=self._ble_device,
+                    name='tuya_ble_lock', disconnected_callback=disconnected,
+                    max_attempts=1, use_services_cache=True,
+                    ble_device_callback=lambda: self._ble_device,
+                )
+                return self._client
+
+            client = await self._monitor_io(connect())
 
             def active():
                 return (generation == self._generation and client is self._client

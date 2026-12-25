@@ -44,6 +44,58 @@ ALL_PLATFORMS = [
 ]
 
 
+def _register_ble_updates(hass, entry, mac, session, coordinator, monitor, device):
+    """Keep registration replay and route selection local to this lock."""
+    address = mac.upper()
+    replaying = True
+
+    def allow_classic(info):
+        if (session.requires_v2 or not info.connectable or coordinator._stopping
+                or info.device.address.upper() != address
+                or getattr(info, 'address', address).upper() != address):
+            return False
+        if session.observe_fd50(info.service_data.get(SERVICE_UUID, b'')):
+            entry.async_create_background_task(
+                hass, session.async_disconnect(), 'tuya_ble_lock_retire_classic',
+            )
+        if session.requires_v2:
+            coordinator._publish_transport()
+            return False
+        return True
+
+    if monitor and device:
+        info = bluetooth.async_last_service_info(hass, mac, connectable=True)
+        if info:
+            allow_classic(info)
+
+    @callback
+    def update_ble(info: bluetooth.BluetoothServiceInfoBleak, change: bluetooth.BluetoothChange) -> None:
+        nonlocal device
+        if monitor:
+            if not allow_classic(info):
+                return
+            if replaying:
+                # Process all security flags before scheduling any startup work.
+                # Cached history must not replace HA's selected proxy route.
+                if device is None:
+                    device = info.device
+                    session.set_ble_device(device)
+                return
+        if session.set_ble_device(info.device):
+            entry.async_create_background_task(
+                hass, coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',
+            )
+
+    entry.async_on_unload(bluetooth.async_register_callback(
+        hass, update_ble, BluetoothCallbackMatcher({ADDRESS: mac}), bluetooth.BluetoothScanningMode.ACTIVE,
+    ))
+    replaying = False
+    if device and not (monitor and session.requires_v2):
+        entry.async_create_background_task(
+            hass, coordinator.async_one_shot_status(), f'tuya_ble_lock_status_{mac}',
+        )
+
+
 def _platforms_for_devices(profiles: dict[str, dict]) -> list[Platform]:
     """Determine which platforms to load based on all device profiles."""
     platforms = {Platform.LOCK, Platform.SENSOR, Platform.BUTTON, Platform.SWITCH}
@@ -220,62 +272,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             adapter.subscribe(on_report)
             entry.async_on_unload(adapter.close)
 
-        def _allow_classic(info, _session=session, _coordinator=coordinator, _address=mac.upper()):
-            """Check cached and live monitor advertisements without changing routes."""
-            if (_session.requires_v2 or not info.connectable or _coordinator._stopping
-                    or info.device.address.upper() != _address
-                    or getattr(info, 'address', _address).upper() != _address):
-                return False
-            if _session.observe_fd50(info.service_data.get(SERVICE_UUID, b'')):
-                entry.async_create_background_task(
-                    hass, _session.async_disconnect(), 'tuya_ble_lock_retire_classic',
-                )
-            if _session.requires_v2:
-                _coordinator._publish_transport()
-                return False
-            return True
-
-        if ble_device and profile.get('monitor_only'):
-            info = bluetooth.async_last_service_info(hass, mac, connectable=True)
-            if info:
-                _allow_classic(info)
-
-        # Register bluetooth callback to keep BLE device reference fresh
-        # This is critical for ESPHome BLE proxy support — the callback fires
-        # whenever any adapter (local or proxy) sees an advertisement from this
-        # device, updating the BLEDevice with the correct source/proxy routing.
-        @callback
-        def _async_update_ble(
-            service_info: bluetooth.BluetoothServiceInfoBleak,
-            change: bluetooth.BluetoothChange,
-            _session=session,
-            _coordinator=coordinator,
-            _monitor=profile.get('monitor_only', False),
-            _allow=_allow_classic,
-        ) -> None:
-            if _monitor and not _allow(service_info):
-                return
-            if _session.set_ble_device(service_info.device):
-                entry.async_create_background_task(
-                    hass, _coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',
-                )
-
-        entry.async_on_unload(
-            bluetooth.async_register_callback(
-                hass,
-                _async_update_ble,
-                BluetoothCallbackMatcher({ADDRESS: mac}),
-                bluetooth.BluetoothScanningMode.ACTIVE,
-            )
-        )
-
-        # One-shot status fetch in background
-        if not ble_device or (profile.get('monitor_only') and session.requires_v2):
-            continue
-        entry.async_create_background_task(
-            hass, coordinator.async_one_shot_status(),
-            f"tuya_ble_lock_status_{mac}",
-        )
+        _register_ble_updates(hass, entry, mac, session, coordinator,
+                              profile.get('monitor_only', False), ble_device)
 
     platforms = _platforms_for_devices(profiles)
     runtime_data = TuyaBLELockData(

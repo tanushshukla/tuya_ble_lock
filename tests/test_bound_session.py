@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import bleak_retry_connector as connector
+
 from custom_components.tuya_ble_lock import ble_protocol as wire, ble_session as ble
 from custom_components.tuya_ble_lock import async_unload_entry
 from custom_components.tuya_ble_lock import coordinator as coordinator_module
@@ -185,6 +187,83 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
             self.transport.dropped(self.transport)
             self.assert_cleared(session)
             await coordinator.async_shutdown()
+
+    async def test_cancel_at_connector_handoff(self):
+        for swallow in (False, True):
+            session = make_session()
+            started = asyncio.Event()
+
+            async def connect(**kwargs):
+                client = await self.transport.connect(**kwargs)
+                if swallow:
+                    started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        pass
+                else:
+                    asyncio.get_running_loop().call_soon(parent.cancel)
+                return client
+
+            with (self.subTest(swallow=swallow), patch.object(ble, 'establish_connection', connect),
+                  patch.object(self.transport, 'disconnect', wraps=self.transport.disconnect) as close,
+                  patch.object(self.transport, 'start_notify', wraps=self.transport.start_notify) as subscribe):
+                parent = asyncio.create_task(session.async_connect())
+                if swallow:
+                    await started.wait()
+                    parent.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await parent
+                close.assert_awaited_once()
+                subscribe.assert_not_awaited()
+                assert not self.transport.requests and not self.transport.pending
+                assert not self.transport.is_connected and session.failure_stage == 'connect'
+                self.assert_cleared(session)
+
+    async def test_backend_swallows_cancellation_during_handshake(self):
+        for stage in ('subscribe', 'device info', 'reauthentication'):
+            session = make_session()
+            self.transport = Transport()
+            started = asyncio.Event()
+            write = self.transport.write_gatt_char
+            after_cancel = []
+
+            async def swallow(*args, **kwargs):
+                if stage == 'reauthentication' and not self.transport.requests:
+                    return await write(*args, **kwargs)
+                if started.is_set():
+                    after_cancel.append(True)
+                    raise ConnectionError
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+
+            method = 'start_notify' if stage == 'subscribe' else 'write_gatt_char'
+            with (self.subTest(stage=stage), patch.object(ble, 'establish_connection', self.transport.connect),
+                  patch.object(self.transport, method, swallow),
+                  patch.object(self.transport, 'disconnect', wraps=self.transport.disconnect) as close):
+                parent = asyncio.create_task(session.async_connect())
+                await started.wait()
+                parent.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(parent, 1)
+                assert not after_cancel and session.failure_stage == stage
+                close.assert_awaited_once()
+                self.assert_cleared(session)
+
+    async def test_installed_connector_does_not_retry_transient_failure(self):
+        session = make_session()
+        with (patch.object(ble, 'establish_connection', connector.establish_connection),
+              patch.object(connector, 'IS_LINUX', False),
+              patch.object(connector, '_has_valid_services_in_cache', return_value=False),
+              patch.object(ble.BleakClientWithServiceCache, '__init__', return_value=None),
+              patch.object(ble.BleakClientWithServiceCache, 'connect', side_effect=BrokenPipeError) as connect):
+            assert not await session.async_connect()
+            connect.assert_awaited_once()
+        assert session.failure_stage == 'connect'
+        self.assert_cleared(session)
 
     async def test_bound_reconnect(self):
         session = make_session()
