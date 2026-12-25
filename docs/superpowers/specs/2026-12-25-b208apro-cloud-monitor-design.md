@@ -2,13 +2,17 @@
 
 ## Outcome and boundaries
 
-Show the last reported battery, raw motor value and a short history of activity for one explicitly selected, already registered B208APRO. Keep the existing hub, device store, entity IDs, Smart Life registration, Bluetooth paths and official Tuya integration intact. The pilot uses an existing EU developer project. No new subscription, gateway, independent mobile login or change to LocalTuya is required.
+Show the last reported battery, raw motor value and a short history of activity for each explicitly selected, already registered B208APRO. Keep the existing hub, device store, entity IDs, Smart Life registration, Bluetooth paths and official Tuya integration intact. Start the live pilot with a single lock. No new subscription, gateway, independent mobile login or change to LocalTuya is required.
+
+## Multiple locks
+
+Share a single EU project client and token across the hub. Each lock has an independent account binding, reporting interval, history, retry state and diagnostics. Stagger automatic reads and share project rate limits. Show the combined monthly estimate when adding or changing a lock; other applications and extra pages also consume quota. Do not assume a particular project allowance. Test five simultaneous registrations with synthetic data. Adding, removing or suspending one binding must preserve its siblings. Remove stored project credentials when the last binding is disabled.
 
 This extends the [hybrid design](2026-12-24-b208apro-hybrid-design.md) with an optional source of historical observations. It grants no command capabilities. Cloud reports never establish BLE contact, physical position, handle engagement, successful entry or current lock state. No alarm triggers, access changes, automatic enrollment or changes to Security V2 are part of this beta.
 
 ## Setup and trust
 
-Use the existing hub's Configure flow. Monitoring defaults to off. Select a registered lock and its official Tuya account, then enter the existing project's client ID and masked secret locally in Home Assistant. Show the EU region and explain that Home Assistant stores configuration locally and backups may contain secrets. Do not read another integration's private storage. Keep project credentials in private config entry data, never in entity attributes or the device store. Keep tokens in memory. Disable removes the binding and project credentials and clears runtime history.
+Use the existing hub's Configure flow. Monitoring defaults to off. Select a registered lock and its official Tuya account, then enter the existing project's client ID and masked secret locally in Home Assistant for the first binding. Show the EU region and explain that Home Assistant stores configuration locally and backups may contain secrets. Do not read another integration's private storage. Keep project credentials in private config entry data, never in entity attributes or the device store. Keep tokens in memory. Disable removes the selected binding and clears its runtime history.
 
 Validate before saving. Resolve the selected official account and exact registered device, including legacy registrations without a stored account selection. Compare the project detail response with the registered device ID, UUID, product `0w6ulw3t`, category `jtmspro`, stored login key prefix and the official device's full local key. Require one unambiguous match. Bind the project user returned by device detail; a project can serve multiple app accounts. Never select a device by display name or the first project user. Retain the original registration unchanged.
 
