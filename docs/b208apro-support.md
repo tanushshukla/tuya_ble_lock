@@ -35,8 +35,10 @@ classic BLE work for that session. Advertising V2 support alone does not trigger
 this guard. The monitor does not implement V2 authentication. Reloading the
 entry starts a new session and checks the available advertisement again.
 
-Notification subscription has a six-second limit. A timeout reports `subscribe`
-and closes the connection without retrying. Neither diagnostic establishes lock
+The monitor waits up to six seconds for notification subscription. On timeout,
+it reports `subscribe`, invalidates the session and skips retries. It then
+attempts to unsubscribe and disconnect with separate time limits. The Bluetooth
+backend might not confirm disconnection. Neither diagnostic establishes lock
 state or successful contact.
 
 ## Optional EU cloud monitoring

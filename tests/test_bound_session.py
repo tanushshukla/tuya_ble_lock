@@ -119,6 +119,15 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         assert session.failure_stage == 'security v2 required'
         self.assert_cleared(session)
 
+    async def wait_started(self, started, task):
+        async def drain():
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(drain)
+        await asyncio.wait_for(started.wait(), timeout=2)
+
     async def test_v2_during_establishment_closes_late_client(self):
         session = make_session()
         started = asyncio.Event()
@@ -132,7 +141,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(ble, 'establish_connection', delayed):
             pending = asyncio.create_task(session.async_connect())
-            await started.wait()
+            await self.wait_started(started, pending)
             session.observe_fd50(V2)
             done, _ = await asyncio.wait([pending], timeout=0.5)
             if not done:
@@ -153,7 +162,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(self.transport, 'write_gatt_char', side_effect=pause) as write:
             pending = asyncio.create_task(session.async_connect())
-            await started.wait()
+            await self.wait_started(started, pending)
             session.observe_fd50(V2)
             assert not await asyncio.wait_for(pending, 0.5)
             write.assert_awaited_once()
@@ -174,7 +183,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(self.transport, 'start_notify', hang), patch.object(ble, '_REPLY_TIMEOUT', 0.03):
                 task = asyncio.create_task(coordinator.async_one_shot_status())
-                await started.wait()
+                await self.wait_started(started, task)
                 if cancel:
                     task.cancel()
                     with self.assertRaises(asyncio.CancelledError):
@@ -210,7 +219,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(self.transport, 'start_notify', wraps=self.transport.start_notify) as subscribe):
                 parent = asyncio.create_task(session.async_connect())
                 if swallow:
-                    await started.wait()
+                    await self.wait_started(started, parent)
                     parent.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await parent
@@ -245,7 +254,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(self.transport, method, swallow),
                   patch.object(self.transport, 'disconnect', wraps=self.transport.disconnect) as close):
                 parent = asyncio.create_task(session.async_connect())
-                await started.wait()
+                await self.wait_started(started, parent)
                 parent.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(parent, 1)
