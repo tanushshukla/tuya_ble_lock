@@ -81,8 +81,11 @@ class ActivityWindow:
                 continue
             self._events.add((code, seen))
         self._prune(end)
-        if None in self._motors.values():
-            self.page_status = 'partial'
+
+    @property
+    def has_motor_conflicts(self) -> bool:
+        """Retained contradictions affect coverage independently of page validity."""
+        return None in self._motors.values()
 
     def _prune(self, now: datetime) -> None:
         cutoff = now - _DAY

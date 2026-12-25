@@ -357,7 +357,7 @@ class CloudMonitor:
                 return 'partial' if page else 'unavailable'
             complete &= window.page_status == 'complete'
             if result.get('has_more') is False:
-                return 'complete' if complete else 'partial'
+                return 'complete' if complete and not window.has_motor_conflicts else 'partial'
             if page and result.get('has_more') is True:
                 break  # No third request: its cursor is irrelevant.
             key = result.get('last_row_key')

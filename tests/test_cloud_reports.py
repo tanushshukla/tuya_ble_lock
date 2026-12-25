@@ -74,11 +74,11 @@ def test_motor_conflict_across_pages_and_replays():
     assert window.latest_alarm(NOW) is None
     for row in (motor('true', START+1), locked):
         window.merge('example', page(row), START, END)
-        assert window.page_status == 'partial'
+        assert window.page_status == 'complete' and window.has_motor_conflicts
         assert window.motor_reports(NOW) == [(NOW, 'unlocked')]
     assert window.next_expiry(NOW) == NOW + MS
     window.merge('example', page(), START+1, END+1)
-    assert window.page_status == 'complete'
+    assert window.page_status == 'complete' and not window.has_motor_conflicts
     assert window.motor_reports(NOW+timedelta(days=1)) == []
     assert window.next_expiry(NOW+timedelta(days=1)) is None
 

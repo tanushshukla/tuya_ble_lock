@@ -140,9 +140,50 @@ async def setup(path, intervals=(15,), loading=False):
     assert not clock.timers
 
 
+def test_retained_conflict_does_not_extend_backoff(tmp_path):
+    async def run():
+        async with setup(tmp_path) as s:
+            clock, state = s.clock, s.state
+            await clock.advance(0)
+            sync = state['cloud_last_sync']
+            stamp = int(sync.timestamp() * 1000)
+            # A malformed boolean triggers backoff. Subsequent valid pages retain
+            # or replay the same conflict without introducing a transport error.
+            pages = iter([('true', 'false', False), (), ('true',), ('false', 'true'), ()])
+
+            async def history(device, start, end, cursor):
+                await s.api.request('history', device, start, end, cursor)
+                return dict(device_id=device, has_more=False, logs=[
+                    dict(code='lock_motor_state', event_time=stamp, value=v) for v in next(pages)])
+
+            s.api.history = history
+            interval = 900
+            for cycle, delay in enumerate((1800, 900, 900, 900, 900), start=2):
+                await clock.advance(interval)
+                interval = delay
+                assert len(s.api.calls) == cycle * 3
+                assert state['cloud_coverage'] == state['cloud_status'] == 'partial'
+                assert state['cloud_last_sync'] == sync
+                assert s.monitors[0].private_reports()['motors'] == '—'
+                assert clock.delays == [delay, 86400 - clock.elapsed]
+    asyncio.run(run())
+
+
 def test_motor_only_history_outage(tmp_path):
+    from homeassistant.helpers import entity_registry as er
+    from custom_components.tuya_ble_lock import DOMAIN, sensor
+
     async def run():
         async with setup(tmp_path, (0, 0)) as s:
+            await check_outage(s)
+
+    async def check_outage(s):
+        with (patch.object(sensor, 'utcnow', lambda: s.clock.now),
+              patch.object(sensor, 'call_later', s.clock.later)):
+            def value(key):
+                entity = er.async_get(s.hass).async_get_entity_id('sensor', DOMAIN, f'{MAC}_{key}')
+                return s.hass.states.get(entity).state
+
             first, sibling = s.monitors
             async def history(device, start, end, cursor):
                 return dict(device_id=device, has_more=not cursor, last_row_key='next', logs=[
@@ -161,7 +202,15 @@ def test_motor_only_history_outage(tmp_path):
             await s.clock.advance(60)
             assert first.report_lifetime(s.clock.now) == 2
             await s.clock.advance(2)
-            assert not s.clock.timers and first.private_reports()['motors'] == '—'
+            assert first.private_reports()['motors'] == '—'
+            await s.clock.advance(899 - s.clock.elapsed)
+            assert value('last_reported_lock_state') == 'locked'
+            assert value('motor_report_recency') == 'recent'
+            await s.clock.advance(1)
+            assert value('last_reported_lock_state') == 'locked'
+            assert value('motor_report_recency') == 'older'
+            assert value('cloud_coverage') == 'unavailable'
+            assert not s.clock.timers and len(s.api.calls) == 3
     asyncio.run(run())
 
 
