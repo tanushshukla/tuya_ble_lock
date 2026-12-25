@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 
+from custom_components.tuya_ble_lock.readiness import readiness
 from test_cloud_options import MAC, PROJECT, confirm, options, prepare
 
 
@@ -107,5 +108,25 @@ def test_unverified_identity_withholds_keys(tmp_path, issue):
             assert status['identity'] != 'Verified'
             assert status['security'] == 'Not checked'
             assert status['local'] == ('Missing' if issue == 'missing' else 'Not checked')
-            assert 'blocked' in status['bluetooth'].lower()
+            assert 'unverified' in status['bluetooth'].lower()
+            assert 'blocked' not in status['bluetooth'].lower()
+    asyncio.run(run())
+
+
+def test_stale_binding_skips_cache_entirely(tmp_path):
+    class NoLookup(dict):
+        def get(self, key, default=None):
+            pytest.fail('Conflicting identifiers must be rejected before cache access')
+
+        __contains__ = __getitem__ = get
+
+    async def run():
+        async with options(tmp_path) as s:
+            runtime = s.entry.runtime_data
+            s.accounts[1].runtime_data.manager.device_map = NoLookup()
+            status = readiness(s.accounts, runtime.device_store.devices, MAC,
+                               dict(entry_id='account', device_id='offline1'),
+                               runtime.coordinators[MAC]._session)
+            assert status['identity'] != 'Verified'
+            assert status['local'] == status['security'] == 'Not checked'
     asyncio.run(run())

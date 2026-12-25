@@ -19,7 +19,7 @@ def readiness(entries, devices, mac, binding, session):
     """Return fixed labels only. A cloud binding never provisions a BLE account."""
     record = devices.get(mac)
     result = dict(account='Unavailable', identity='Not checked', local='Not checked',
-                  security='Not checked', bluetooth='Blocked: registration unavailable')
+                  security='Not checked', bluetooth='Unverified: registration unavailable')
     if not record or session is None:
         return result
 
@@ -34,7 +34,7 @@ def readiness(entries, devices, mac, binding, session):
     elif legacy:
         result['bluetooth'] = 'Unverified: legacy registration has no Bluetooth account selection'
     else:
-        result['bluetooth'] = 'Blocked: account or registration could not be verified'
+        result['bluetooth'] = 'Authentication unverified: no active authenticated session'
 
     if legacy and not binding:
         result['account'] = 'Legacy registration: no account selected'
@@ -47,6 +47,9 @@ def readiness(entries, devices, mac, binding, session):
         result['account'] = 'Selected account unavailable or ambiguous'
         return result
     result['account'] = 'Cloud only (legacy registration)' if legacy else 'Selected and loaded'
+    if record.get('virtual_id') != device_id.encode().ljust(22, b'\0').hex():
+        result['identity'] = 'Device selection conflicts with registration'
+        return result
     manager = getattr(getattr(selected[0], 'runtime_data', None), 'manager', None)
     cache = getattr(manager, 'device_map', None)
     device = cache.get(device_id) if isinstance(cache, Mapping) else None
@@ -70,6 +73,4 @@ def readiness(entries, devices, mac, binding, session):
     result['local'] = local
     result['security'] = _key_status(*(getattr(device, name, None) for name in
                                       ('sec_key', 'secKey', 'security_key', 'securityKey')))
-    if not legacy and not session.requires_v2 and not session.authenticated:
-        result['bluetooth'] = 'Authentication unverified: no active authenticated session'
     return result
