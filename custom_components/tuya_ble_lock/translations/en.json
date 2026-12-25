@@ -39,13 +39,13 @@
   "options": {
     "step": {
       "init": {
-        "title": "B208APRO cloud monitoring",
+        "title": "B208APRO Bluetooth and cloud monitoring",
         "description": "Select one registered lock. Monitoring is off by default.",
         "data": {"mac": "Registered lock"}
       },
       "settings": {
-        "title": "Cloud reports",
-        "description": "View reports without saving, or turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
+        "title": "Bluetooth readiness and cloud reports",
+        "description": "**Bluetooth readiness**\n\nSmart Life account (Tuya): {account}\n\nDevice identity: {identity}\n\nLocal key: {local}\n\nSecurity V2 key: {security}\n\nBluetooth: {bluetooth}\n\nThis snapshot uses cached data. Available keys do not prove authentication or lock state. Close without submitting to leave settings unchanged.\n\n**Cloud monitoring**\n\nView reports without saving, or turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
         "data": {"enabled": "Enable read-only EU cloud monitoring", "show_reports": "View private reports only (ignore setting changes)"}
       },
       "reports": {

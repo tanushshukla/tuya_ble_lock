@@ -41,6 +41,22 @@ attempts to unsubscribe and disconnect with separate time limits. The Bluetooth
 backend might not confirm disconnection. Neither diagnostic establishes lock
 state or successful contact.
 
+## Check Bluetooth readiness
+
+Open **Configure** on the hub, select a B208APRO and read the snapshot above
+the cloud settings. Close the form without submitting to leave settings alone.
+Reopen it to refresh the snapshot. Viewing it makes no network requests or
+Bluetooth connection attempts and shows no key values.
+
+For an older registration, **Cloud only** means the check uses the account
+already selected for that lock's cloud reports. This does not bind the account
+to Bluetooth. Without either selection, the check skips account lookup.
+**Verified** means the cached device matches the saved registration. **Missing**
+means the selected account cache lacks that key; **Not checked** means there
+was insufficient information to assess it. **Available** describes the format
+of cached material. Only a live authenticated session establishes BLE contact.
+This build cannot authenticate a Security V2 lock even if both keys are present.
+
 ## Optional EU cloud monitoring
 
 Monitoring through the developer API starts **off**. In Settings → Devices &

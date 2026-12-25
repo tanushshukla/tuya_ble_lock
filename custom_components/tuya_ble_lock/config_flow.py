@@ -31,6 +31,7 @@ from .const import (
 )
 from .device_store import DeviceStore
 from .device_profiles import monitor_record
+from .readiness import readiness
 from .tuya_cloud import async_fetch_auth_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -400,7 +401,12 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             fields = {vol.Required('enabled', default=self._mac in self._bindings): bool}
             if self._mac in self._owner().cloud_monitors:
                 fields[vol.Optional('show_reports', default=False)] = bool
-            return self.async_show_form(step_id='settings', data_schema=vol.Schema(fields))
+            runtime = self._owner()
+            coordinator = runtime.coordinators.get(self._mac)
+            status = readiness(self._accounts(), runtime.device_store.devices, self._mac,
+                               self._bindings.get(self._mac, {}), coordinator._session if coordinator else None)
+            return self.async_show_form(step_id='settings', data_schema=vol.Schema(fields),
+                                        description_placeholders=status)
         if user_input.get('show_reports'):
             return await self.async_step_reports()
         if user_input['enabled']:
