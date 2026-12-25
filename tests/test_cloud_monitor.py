@@ -4,7 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryChange, SIGNAL_CONFIG_ENTRY_CHANGED
@@ -47,6 +47,7 @@ class Transport:
     more = False
     duplicate = False
     pause = None
+    hold_cancel = False
 
     def __init__(self, clock, details):
         self.clock, self.details = clock, details
@@ -60,7 +61,8 @@ class Transport:
             try:
                 await self.release.wait()
             except asyncio.CancelledError:
-                pass  # Simulate a transport returning a late result during teardown.
+                if self.hold_cancel:
+                    await self.release.wait()
         if error := self.errors.get((name, device)):
             raise error
 
@@ -112,8 +114,8 @@ async def setup(path, intervals=(15,), loading=False):
         forward = hass.config_entries.async_forward_entry_setups
 
         async def check_forward(hub, platforms):
-            assert set(hub.runtime_data.cloud_monitors) == set(bindings)
-            assert not api.calls and not clock.timers
+            assert set(hub.runtime_data.cloud_monitors) == set(hub.data['cloud_monitor']['bindings'])
+            assert not client.return_value.calls and not clock.timers
             await forward(hub, platforms)
 
         config = dict(client_id='private-client', secret='private-secret', bindings=bindings)
@@ -132,7 +134,7 @@ async def setup(path, intervals=(15,), loading=False):
             data = entry.runtime_data
             yield NS(clock=clock, api=api, monitors=list(data.cloud_monitors.values()),
                      state=data.coordinators[MAC].state, data=data, hass=hass, entry=entry,
-                     account=account, bindings=bindings)
+                     account=account, bindings=bindings, client=client)
         hass.config_entries.async_update_entry(entry, data={})
         assert await hass.config_entries.async_reload(entry.entry_id)
     assert not clock.timers
@@ -163,6 +165,9 @@ def test_cycle(tmp_path, minutes, caplog):
             api.cursor = 'private-cursor'
             await refresh()
             assert state['cloud_coverage'] == 'partial' and len(api.calls) == 10
+            if minutes:
+                # A second page needs no cursor: no third request is allowed.
+                assert clock.delays[-1] == 900
             assert api.calls[-1][2:4] == api.calls[-2][2:4]
             assert api.calls[-1][3] - api.calls[-1][2] == 86400000
             api.more, api.duplicate = False, True
@@ -303,4 +308,143 @@ def test_failure_after_close(tmp_path, caplog):
             await refresh
             assert worker.cancelled() or worker.exception() is None
             assert not s.clock.delays and 'private-error' not in caplog.text
+    asyncio.run(run())
+
+
+async def account_state(s, state, change=ConfigEntryChange.UPDATED):
+    s.account.state = state
+    async_dispatcher_send(s.hass, SIGNAL_CONFIG_ENTRY_CHANGED, change, s.account)
+    await s.hass.async_block_till_done()
+
+
+def test_account_reload(tmp_path):
+    async def run():
+        async with setup(tmp_path, (15, 0, 5)) as s:
+            automatic, manual, suspended = s.monitors
+            await s.clock.advance(0)
+            await manual.async_refresh()
+            s.api.errors['detail', 'offline2'] = CloudError('permission')
+            await suspended.async_refresh()
+            s.api.errors.clear()
+            s.api.pause, s.api.hold_cancel = 'history', True
+            refresh = asyncio.create_task(automatic.async_refresh())
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            calls = len(s.api.calls)
+            await account_state(s, 'unload_in_progress')
+            await account_state(s, 'not_loaded')
+            assert not s.clock.timers and not s.state['cloud_activity']
+            await manual.async_refresh()
+            await account_state(s, 'setup_in_progress')
+            await account_state(s, 'loaded')
+            s.api.release.set()
+            await refresh
+            assert len(s.api.calls) == calls and s.state['battery_percent'] is None
+            assert s.clock.delays == [0]
+            await s.clock.advance(0)
+            assert s.state['cloud_status'] == 'ok' and s.state['cloud_activity']
+            assert [c[:2] for c in s.api.calls[calls:]] == [
+                ('detail', 'offline'), ('shadow', 'offline'), ('history', 'offline')]
+            assert s.clock.delays == [60, 900]
+            await manual.async_refresh()
+            await suspended.async_refresh()
+            assert s.clock.delays == [60, 60, 60, 300, 900]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', ['identity', 'removed'])
+def test_reload_revocation(tmp_path, change):
+    async def run():
+        async with setup(tmp_path) as s:
+            await s.clock.advance(0)
+            await account_state(s, 'unload_in_progress')
+            if change == 'identity':
+                s.account.runtime_data.manager.device_map['offline'].local_key = 'sample-key-12346'
+                s.api.details['offline']['local_key'] = 'sample-key-12346'
+            else:
+                await account_state(s, 'not_loaded', ConfigEntryChange.REMOVED)
+            await account_state(s, 'loaded')
+            await s.monitors[0].async_refresh()
+            assert not s.clock.timers and s.state['cloud_status'] == 'identity'
+            assert len(s.api.calls) == 3
+    asyncio.run(run())
+
+
+def test_project_reload(tmp_path):
+    async def run():
+        async with setup(tmp_path, (15, 0)) as s:
+            s.api.errors['detail', 'offline'] = CloudError('rate_limit', 7200)
+            await s.clock.advance(0)
+            await s.clock.advance(300)
+            config = s.entry.data['cloud_monitor']
+            bindings = {mac: dict(row, minutes=5) for mac, row in s.bindings.items() if mac != MAC}
+            s.hass.config_entries.async_update_entry(s.entry, data={
+                'cloud_monitor': dict(config, bindings=bindings, secret='rotated-secret')})
+            api = s.client.return_value = Transport(s.clock, s.api.details)
+            assert await s.hass.config_entries.async_reload(s.entry.entry_id)
+            await s.clock.advance(0)
+            await next(iter(s.entry.runtime_data.cloud_monitors.values())).async_refresh()
+            await s.clock.advance(6899)
+            assert not api.calls
+            await s.clock.advance(1)
+            assert len(api.calls) == 3
+    asyncio.run(run())
+
+
+def test_late_project_limit(tmp_path):
+    async def run():
+        async with setup(tmp_path, (0, 0)) as s:
+            s.api.pause = 'shadow'
+            s.api.errors['shadow', 'offline'] = CloudError('rate_limit', 7200)
+            first, second = s.monitors
+            refresh = asyncio.create_task(first.async_refresh())
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            await first.async_close()
+            await refresh
+            s.api.pause = None
+            await second.async_refresh()
+            assert len(s.api.calls) == 2 and not s.state['cloud_activity']
+            await s.clock.advance(7200)
+            await second.async_refresh()
+            assert len(s.api.calls) == 5
+    asyncio.run(run())
+
+
+def test_successful_cap(tmp_path):
+    async def run():
+        async with setup(tmp_path) as s:
+            await s.clock.advance(0)
+            sync = s.state['cloud_last_sync']
+            original = s.api.history
+
+            async def page(device, start, end, cursor):
+                result = await original(device, start, end, cursor)
+                return dict(result, has_more=True, last_row_key='next' if cursor else 'first')
+
+            s.api.history = page
+            for _ in range(2):
+                await s.clock.advance(900)
+                assert s.state['cloud_coverage'] == 'partial' and s.state['cloud_last_sync'] == sync
+                assert s.clock.delays == [60, 900]
+            s.api.errors['second', 'offline'] = CloudError('timeout')
+            await s.clock.advance(900)
+            assert s.clock.delays == [60, 1800]
+            s.api.errors.clear()
+            await s.clock.advance(1800)
+            assert s.clock.delays == [60, 900]
+    asyncio.run(run())
+
+
+def test_failed_forward(tmp_path):
+    async def run():
+        async with setup(tmp_path) as s:
+            captured = []
+
+            async def fail(entry, platforms):
+                captured.extend(entry.runtime_data.cloud_monitors.values())
+                raise RuntimeError('synthetic platform failure')
+
+            with patch.object(s.hass.config_entries, 'async_forward_entry_setups', AsyncMock(side_effect=fail)):
+                assert not await s.hass.config_entries.async_reload(s.entry.entry_id)
+            assert len(captured) == 1 and captured[0]._api is captured[0]._task is None
+            assert not s.clock.timers and not s.api.calls
     asyncio.run(run())

@@ -4,9 +4,8 @@ import asyncio
 from copy import deepcopy
 from hashlib import sha256
 from time import monotonic
-from weakref import WeakKeyDictionary
 
-from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED
+from homeassistant.config_entries import ConfigEntryChange, SIGNAL_CONFIG_ENTRY_CHANGED
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -16,6 +15,7 @@ from homeassistant.util.dt import utcnow
 from .cloud_api import CloudAPI, CloudError
 from .cloud_identity import Binding, resolve_device_id, verify_binding
 from .cloud_reports import ActivityWindow, decode_shadow
+from .const import DOMAIN
 from .device_profiles import selected_device
 
 
@@ -27,7 +27,6 @@ class _Project:
         self.until = 0.0
 
 
-_projects = WeakKeyDictionary()
 _SUSPEND = ('permission', 'plan')
 
 
@@ -75,10 +74,16 @@ class CloudMonitor:
     def __init__(self, hass, entry, coordinator, api, binding: Binding, minutes: int):
         self._hass, self._entry, self._coordinator = hass, entry, coordinator
         self._api, self._binding = api, binding
-        self._project = _projects.setdefault(api, _Project())
+        # Same EU project across hub reloads and secret rotations. Retain only
+        # the gate and a monotonic deadline, never the client or credentials.
+        projects = hass.data[DOMAIN].setdefault('cloud_projects', {})
+        project_id = sha256(entry.data['cloud_monitor']['client_id'].encode()).digest()
+        self._project = projects.setdefault(project_id, _Project())
         self._interval = self._delay = minutes * 60
         self._window = ActivityWindow()
         self._task = self._poll = self._expiry = None
+        self._retired = set()
+        self._suspended = None
         self._remove = []
         self._started = self._ready = False
         self._identity = None
@@ -103,6 +108,9 @@ class CloudMonitor:
 
     @callback
     def _changed(self, change, entry):
+        if change == ConfigEntryChange.REMOVED and entry.entry_id == self._binding.entry_id:
+            self._withdraw('identity')
+            return
         if entry is self._entry or entry.entry_id == self._binding.entry_id:
             self._check_start()
 
@@ -111,7 +119,7 @@ class CloudMonitor:
             return
         self._ready = True
         automatic = [m for m in self._entry.runtime_data.cloud_monitors.values() if m._interval]
-        if self._interval:
+        if self._interval and not self._suspended:
             self._schedule(automatic.index(self) * 2)
 
     def _valid(self, detail=None) -> bool:
@@ -133,10 +141,12 @@ class CloudMonitor:
                 raise ValueError
             entries = self._hass.config_entries.async_entries('tuya')
             accounts = [e for e in entries if e.entry_id == b.entry_id]
-            if not self._ready and len(accounts) == 1:
+            if len(accounts) == 1:
                 state = accounts[0].state
-                if getattr(state, 'value', state) in ('not_loaded', 'setup_in_progress', 'setup_retry'):
-                    return False  # A config entry signal resumes startup, even in manual mode.
+                if getattr(state, 'value', state) != 'loaded':
+                    if self._ready:
+                        self._pause(self._suspended or 'unavailable')
+                    return False  # Recheck the pinned identity on the next loaded signal.
             devices = data.device_store.devices
             if resolve_device_id(entries, devices, b.mac, b.entry_id) != b.device_id:
                 raise ValueError
@@ -160,20 +170,27 @@ class CloudMonitor:
         for remove in self._remove:
             remove()
         self._remove.clear()
+        self._pause(status)
+
+    def _pause(self, status):
+        """Retire this generation even if cancellation races a quick reload."""
+        self._ready = False
         for timer in (self._poll, self._expiry):
             if timer:
                 timer.cancel()
         self._poll = self._expiry = None
-        if self._task and self._task is not asyncio.current_task():
-            self._task.cancel()
+        if task := self._task:
+            self._task = None
+            self._retired.add(task)
+            if task is not asyncio.current_task():
+                task.cancel()
         self._window = ActivityWindow()
         self._coordinator.clear_cloud_reports(status)
 
     async def async_close(self) -> None:
         self._withdraw('unavailable')
-        if self._task:
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
+        if self._retired:
+            await asyncio.gather(*self._retired, return_exceptions=True)
 
     def _schedule(self, delay):
         if self._interval:
@@ -193,6 +210,7 @@ class CloudMonitor:
         return self._task
 
     def _finished(self, task):
+        self._retired.discard(task)
         if task is self._task:
             self._task = None
             if task.cancelled():
@@ -204,7 +222,7 @@ class CloudMonitor:
 
     async def _read(self, method, *args):
         async with self._project.gate:
-            if not self._valid():
+            if asyncio.current_task() is not self._task or not self._valid():
                 raise asyncio.CancelledError
             if monotonic() < self._project.until:
                 raise CloudError('rate_limit')
@@ -216,12 +234,13 @@ class CloudMonitor:
             except Exception:
                 # Never let an unexpected transport exception reach HA's task logger.
                 failure = CloudError('network')
-            if not self._valid():
+            # A 429 still applies to siblings even if the caller was retired.
+            if failure and failure.kind == 'rate_limit':
+                delay = max(self._delay, failure.retry_after or 60)
+                self._project.until = max(self._project.until, monotonic() + min(delay, 2**53))
+            if asyncio.current_task() is not self._task or not self._valid():
                 raise asyncio.CancelledError
             if failure:
-                if failure.kind == 'rate_limit':
-                    delay = max(self._delay, failure.retry_after or 60)
-                    self._project.until = monotonic() + min(delay, 2**53)
                 raise failure
             if not isinstance(result, dict):
                 raise CloudError('malformed')
@@ -239,14 +258,19 @@ class CloudMonitor:
                 errors.append(exc.kind)
                 return 'partial' if page else 'unavailable'
             window.merge(self._binding.device_id, result, start, end)
+            if window.page_status != 'complete':
+                errors.append('malformed')
             if window.page_status == 'unavailable':
                 return 'partial' if page else 'unavailable'
             complete &= window.page_status == 'complete'
             if result.get('has_more') is False:
                 return 'complete' if complete else 'partial'
+            if page and result.get('has_more') is True:
+                break  # No third request: its cursor is irrelevant.
             key = result.get('last_row_key')
             if (result.get('has_more') is not True or not isinstance(key, str)
-                    or not key.strip() or not key.isprintable() or key == cursor):
+                    or not key.strip() or not key.isprintable()):
+                errors.append('cursor')
                 return 'partial'
             cursor = key
             del result
@@ -275,22 +299,21 @@ class CloudMonitor:
             return
         self._window = window
         state = self._coordinator.state
-        complete = (coverage == 'complete' and
-                    {r.field for r in reports} == {'battery_percent', 'motor_report'})
-        suspended = next((kind for kind in errors if kind in _SUSPEND), None)
-        if complete:
+        shadow_ok = {r.field for r in reports} == {'battery_percent', 'motor_report'}
+        self._suspended = next((kind for kind in errors if kind in _SUSPEND), None)
+        # Hitting the page budget alone is expected on a busy lock.
+        self._delay = self._interval if shadow_ok and not errors else min(3600, self._delay * 2)
+        if coverage == 'complete' and shadow_ok:
             state['cloud_last_sync'] = utcnow()
-            self._delay = self._interval
             status = 'ok'
         else:
-            self._delay = min(3600, self._delay * 2)
-            status = suspended or ('rate_limit' if 'rate_limit' in errors else
-                                   'partial' if reports or coverage != 'unavailable' else 'unavailable')
+            status = self._suspended or ('rate_limit' if 'rate_limit' in errors else
+                                         'partial' if reports or coverage != 'unavailable' else 'unavailable')
         state.update(cloud_status=status, cloud_coverage=coverage)
         for report in reports:
             self._coordinator._accept_observation(report)
         self._publish_activity()
-        if not suspended and self._api is not None:
+        if not self._suspended and self._api is not None:
             self._schedule(max(self._delay, self._project.until - monotonic()))
 
     def _publish_activity(self):
