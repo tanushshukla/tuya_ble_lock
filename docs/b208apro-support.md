@@ -78,7 +78,7 @@ retry and acceptance contract for this lock.
 
 ## Offline upgrade and rollback
 
-**Hold migration and control releases.** The manifest stays at `0.2.0b1`.
+**Hold migration and control releases.** Version `0.3.0b1` is a diagnostic test prerelease.
 Neither BLE nor official Tuya qualifies for lock or unlock. The native lock
 entity remains absent. The refresh button requests monitoring only.
 

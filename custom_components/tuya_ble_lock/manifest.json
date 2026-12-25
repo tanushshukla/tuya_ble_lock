@@ -1,7 +1,7 @@
 {
   "domain": "tuya_ble_lock",
   "name": "Tuya BLE Lock",
-  "version": "0.2.0b1",
+  "version": "0.3.0b1",
   "codeowners": ["@tanushshukla"],
   "config_flow": true,
   "documentation": "https://github.com/tanushshukla/tuya_ble_lock#readme",
