@@ -3,7 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -15,6 +15,7 @@ from homeassistant.helpers import device_registry as dr
 
 from custom_components import tuya_ble_lock as hub
 from custom_components.tuya_ble_lock.ble_session import TuyaBLELockSession
+from custom_components.tuya_ble_lock.const import SERVICE_UUID
 
 MAC = '02:00:00:00:00:06'
 BETA = dict(name='Fixture', product_id='0w6ulw3t', uuid='synthetic-uuid06',
@@ -29,7 +30,7 @@ def original_ids(hass):
 
 
 @asynccontextmanager
-async def installation(path, record=BETA, extra=None, valid=(MAC,)):
+async def installation(path, record=BETA, extra=None, valid=(MAC,), device=None):
     # Frozen 5c9fdd6 storage contract, independent of candidate DeviceStore.
     records = {**(extra or {}), MAC: record}
     store = path / '.storage' / 'tuya_ble_lock_devices'
@@ -61,7 +62,7 @@ async def installation(path, record=BETA, extra=None, valid=(MAC,)):
         return False
 
     with (patch.object(integration, 'dependencies', []),
-          patch.object(hub.bluetooth, 'async_ble_device_from_address', return_value=None),
+          patch.object(hub.bluetooth, 'async_ble_device_from_address', return_value=device),
           patch.object(hub.bluetooth, 'async_register_callback', register),
           patch.object(TuyaBLELockSession, '_send_encrypted', capture),
           patch.object(TuyaBLELockSession, 'async_control', capture),
@@ -128,6 +129,75 @@ def test_bad_credentials_do_not_prevent_healthy_setup(tmp_path, caplog):
             logs = [r.getMessage() for r in caplog.records if r.name == hub.__name__]
             assert logs.count('Skipping device with invalid stored credentials') == 6
             assert all(secret not in str(logs) for secret in (*bad, 'invalid-secret', BETA['uuid']))
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('startup', [True, False])
+def test_v2_advertisement_stops_before_gatt(tmp_path, startup):
+    async def run():
+        device = SimpleNamespace(address=MAC)
+        info = SimpleNamespace(device=device, connectable=True, address=MAC,
+                               service_data={SERVICE_UUID: b'\x49\x0c\x00\x08' + b'x'*8})
+        with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=info),
+              patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt,
+              patch('custom_components.tuya_ble_lock.ble_session.establish_connection',
+                    side_effect=ConnectionError) as connect):
+            async with installation(tmp_path, device=device if startup else None) as (hass, entry, callbacks, writes):
+                coordinator = entry.runtime_data.coordinators[MAC]
+                callback, = callbacks
+                if not startup:
+                    callback(SimpleNamespace(**{**vars(info), 'connectable': False}), None)
+                    other = SimpleNamespace(address='02:00:00:00:00:07')
+                    callback(SimpleNamespace(**{**vars(info), 'device': other}), None)
+                    assert coordinator._session.failure_stage is None
+                    callback(info, None)
+                await hass.async_block_till_done(wait_background_tasks=True)
+                assert coordinator.state['failure_stage'] == 'security v2 required'
+                assert coordinator.state['last_contact'] is None
+                with patch.object(coordinator, 'async_one_shot_status') as refresh:
+                    callback(info, None)
+                    refresh.assert_not_called()
+                connect.assert_not_called()
+                attempt.assert_not_called()
+                assert not writes
+    asyncio.run(run())
+
+
+def test_cached_v2_support_preserves_selected_route(tmp_path):
+    async def run():
+        device = SimpleNamespace(address=MAC)
+        info = SimpleNamespace(device=SimpleNamespace(address=MAC), connectable=True, address=MAC,
+                               service_data={SERVICE_UUID: b'\x49\x04\0\x08'})
+        with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=info),
+              patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt):
+            async with installation(tmp_path, device=device) as (hass, entry, _, _):
+                await hass.async_block_till_done(wait_background_tasks=True)
+                attempt.assert_awaited_once()
+                assert entry.runtime_data.coordinators[MAC]._session._ble_device is device
+    asyncio.run(run())
+
+
+def test_late_v2_closes_existing_link_once(tmp_path):
+    async def run():
+        async with installation(tmp_path) as (hass, entry, callbacks, writes):
+            coordinator = entry.runtime_data.coordinators[MAC]
+            session = coordinator._session
+            device = SimpleNamespace(address=MAC)
+            session.set_ble_device(device)
+            session.is_connected = True
+            client = session._client = SimpleNamespace(stop_notify=AsyncMock(), disconnect=AsyncMock())
+            callback, = callbacks
+            info = SimpleNamespace(device=device, connectable=True, address=MAC,
+                                   service_data={SERVICE_UUID: b'\x49\x08\0\x08'})
+            with patch.object(coordinator, 'async_one_shot_status') as refresh:
+                callback(info, None)
+                callback(info, None)
+                assert not session.is_connected
+                assert coordinator.state['failure_stage'] == 'security v2 required'
+                await hass.async_block_till_done(wait_background_tasks=True)
+                refresh.assert_not_called()
+            client.disconnect.assert_awaited_once()
+            assert not writes and coordinator.state['last_contact'] is None
     asyncio.run(run())
 
 

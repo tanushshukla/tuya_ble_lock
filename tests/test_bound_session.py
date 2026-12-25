@@ -21,6 +21,7 @@ VIRTUAL = b'v' * 22
 UUID = 'u' * 16
 INFO = bytes(5) + b'\x01random'
 DEVICE = SimpleNamespace(address=MAC)
+V2 = b'\x49\x0c\x00\x08' + b'x' * 8
 
 
 def make_session(device=DEVICE):
@@ -97,6 +98,93 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = Transport()
         self.enterContext(patch.object(ble, 'establish_connection', self.transport.connect))
+
+    async def test_late_v2_retires_classic_session(self):
+        session = make_session()
+        for header in (V2[:3], b'\x49\x04\0\x08', b'\x48\x0c\0\x08', b'\x39\x0c\0\x08'):
+            assert not session.observe_fd50(header)
+        assert await session.async_connect()
+        assert session.observe_fd50(V2)
+        self.assert_cleared(session)
+        assert not session.observe_fd50(V2)
+        assert not session.observe_fd50(b'\x49\0\0\x08')
+        for part in self.report_parts():
+            self.transport.notify(None, part)
+        with patch.object(ble, 'establish_connection') as connect:
+            assert not await session.async_connect_single_attempt()
+            connect.assert_not_called()
+        assert not self.transport.is_connected
+        assert session.failure_stage == 'security v2 required'
+        self.assert_cleared(session)
+
+    async def test_v2_during_establishment_closes_late_client(self):
+        session = make_session()
+        started = asyncio.Event()
+
+        async def delayed(**kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return await self.transport.connect(**kwargs)
+
+        with patch.object(ble, 'establish_connection', delayed):
+            pending = asyncio.create_task(session.async_connect())
+            await started.wait()
+            session.observe_fd50(V2)
+            done, _ = await asyncio.wait([pending], timeout=0.5)
+            if not done:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            assert done and not pending.result()
+        assert not self.transport.is_connected and not hasattr(self.transport, 'notify')
+        assert session.failure_stage == 'security v2 required'
+        self.assert_cleared(session)
+
+    async def test_v2_during_fragment_stops_writes(self):
+        session = make_session()
+        started = asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.transport, 'write_gatt_char', side_effect=pause) as write:
+            pending = asyncio.create_task(session.async_connect())
+            await started.wait()
+            session.observe_fd50(V2)
+            assert not await asyncio.wait_for(pending, 0.5)
+            write.assert_awaited_once()
+        assert session.failure_stage == 'security v2 required'
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
+
+    async def test_subscription_timeout_and_cancel(self):
+        for cancel in (False, True):
+            session = make_session()
+            coordinator = self.coordinator(session)
+            started = asyncio.Event()
+
+            async def hang(uuid, callback):
+                self.transport.notify = callback
+                started.set()
+                await asyncio.Event().wait()
+
+            with patch.object(self.transport, 'start_notify', hang), patch.object(ble, '_REPLY_TIMEOUT', 0.03):
+                task = asyncio.create_task(coordinator.async_one_shot_status())
+                await started.wait()
+                if cancel:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                else:
+                    await asyncio.wait_for(task, 0.5)
+            assert coordinator.state['failure_stage'] == 'subscribe'
+            assert not self.transport.is_connected and not self.transport.requests
+            self.transport.notify(None, b'stale')
+            self.transport.dropped(self.transport)
+            self.assert_cleared(session)
+            await coordinator.async_shutdown()
 
     async def test_bound_reconnect(self):
         session = make_session()

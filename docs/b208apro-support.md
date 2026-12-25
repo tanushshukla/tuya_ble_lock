@@ -27,6 +27,18 @@ bindings require owner confirmation before any future write. No account is
 chosen automatically. Reauthentication can replace account data under the same
 entry ID; a matching entry alone cannot prove continuing user permission.
 
+## BLE session limits
+
+When a matching connectable FD50 advertisement indicates a bound v4 lock with
+Security V2 enabled, the monitor reports `security v2 required` and stops
+classic BLE work for that session. Advertising V2 support alone does not trigger
+this guard. The monitor does not implement V2 authentication. Reloading the
+entry starts a new session and checks the available advertisement again.
+
+Notification subscription has a six-second limit. A timeout reports `subscribe`
+and closes the connection without retrying. Neither diagnostic establishes lock
+state or successful contact.
+
 ## Optional EU cloud monitoring
 
 Monitoring through the developer API starts **off**. In Settings → Devices &

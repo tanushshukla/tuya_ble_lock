@@ -81,6 +81,8 @@ class TuyaBLELockSession:
         self._record = record or {}
         self._profile = profile or {}
         self._generation = 0
+        self._requires_v2 = False
+        self._pending_monitor_io: asyncio.Task | None = None
         self.failure_stage: str | None = None
         self._capabilities = Capabilities()
         self._hass = hass
@@ -108,6 +110,23 @@ class TuyaBLELockSession:
         self._dp_report_callback: Callable[[list[dict]], None] | None = None
         self._write_uuid: str = WRITE_UUID
         self._notify_uuid: str = NOTIFY_UUID
+
+    @property
+    def requires_v2(self) -> bool:
+        return self._requires_v2
+
+    def observe_fd50(self, data: bytes) -> bool:
+        """Latch bound v4 with V2 enabled; return whether an idle link needs closing."""
+        if (not self._monitor_only or self._requires_v2 or len(data) < 4
+                or data[0] & 0xF9 != 0x49 or not data[1] & 0x08):
+            return False
+        self._requires_v2 = True
+        self.failure_stage = 'security v2 required'
+        self._invalidate_monitor()
+        if self._pending_monitor_io is not None:
+            self._pending_monitor_io.cancel()
+        # An in-flight reconnect owns its cleanup, including late clients.
+        return self._client is not None and not self._connect_lock.locked()
 
     def set_ble_device(self, ble_device) -> bool:
         """Update proxy routing and flag the first late advertisement."""
@@ -220,7 +239,8 @@ class TuyaBLELockSession:
             writes = ble_protocol.fragment(encrypted, mtu=20, protocol_version=self._protocol_version)
         generation = self._generation
         for w in writes:
-            if self._monitor_only and (generation != self._generation or not self._client.is_connected):
+            if self._monitor_only and (self._requires_v2 or generation != self._generation
+                                       or not self._client.is_connected):
                 raise ConnectionError
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
             await asyncio.sleep(0.05)
@@ -390,6 +410,25 @@ class TuyaBLELockSession:
         self._notif_buf.clear()
         self._capabilities = Capabilities()
 
+    async def _monitor_io(self, operation, timeout=None):
+        """Cancel just the pending BLE operation when the advertisement changes."""
+        task = self._pending_monitor_io = asyncio.create_task(operation)
+        try:
+            if timeout is not None:
+                done, _ = await asyncio.wait([task], timeout=timeout)
+                if not done:
+                    raise TimeoutError
+            return await task
+        except asyncio.CancelledError:
+            if self._requires_v2 and not asyncio.current_task().cancelling():
+                raise ConnectionError from None
+            raise
+        finally:
+            self._pending_monitor_io = None
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+
     async def _reconnect_once(self) -> bool:
         """Attempt only the existing bound FD50 exchange."""
         stage = 'connect'
@@ -406,12 +445,12 @@ class TuyaBLELockSession:
                     self.failure_stage = 'disconnect'
                     self._invalidate_monitor()
 
-            client = await establish_connection(
+            client = await self._monitor_io(establish_connection(
                 client_class=BleakClientWithServiceCache, device=self._ble_device,
                 name='tuya_ble_lock', disconnected_callback=disconnected,
-                max_attempts=2, use_services_cache=True,
+                max_attempts=1, use_services_cache=True,
                 ble_device_callback=lambda: self._ble_device,
-            )
+            ))
             self._client = client
 
             def active():
@@ -431,17 +470,19 @@ class TuyaBLELockSession:
             if self._resolve_gatt_uuids() != (WRITE_UUID, NOTIFY_UUID):
                 raise ValueError
             stage = 'subscribe'
-            await client.start_notify(NOTIFY_UUID, notified)
+            await self._monitor_io(client.start_notify(NOTIFY_UUID, notified), _REPLY_TIMEOUT)
             if not active():
                 raise ConnectionError
             stage = 'device info'
-            info = await self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
+            info = await self._monitor_io(
+                self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
+            )
             if not active() or len(info) < 12 or info[5] != 1:
                 raise ValueError
             stage = 'reauthentication'
             self._derive_session(info[6:12])
             payload = self._device_uuid.encode() + self._login_key + self._virtual_id
-            await self._monitor_exchange(CMD_PAIR, payload, SEC_SESSION_KEY)
+            await self._monitor_io(self._monitor_exchange(CMD_PAIR, payload, SEC_SESSION_KEY))
             if not active():
                 raise ConnectionError
             self._capabilities = Capabilities.for_target(
@@ -457,9 +498,12 @@ class TuyaBLELockSession:
             self.is_connected = True
             return True
         except asyncio.CancelledError:
-            self.failure_stage = stage
+            if not self._requires_v2:
+                self.failure_stage = stage
             raise
         except Exception as exc:
+            if self._requires_v2:
+                return False
             self.failure_stage = stage
             _LOGGER.warning('BLE check: stopped at %s (%s)', stage, type(exc).__name__)
             return False
@@ -528,6 +572,9 @@ class TuyaBLELockSession:
 
     async def _async_connect_inner(self, max_attempts: int = 3) -> bool:
         if self._monitor_only:
+            if self._requires_v2:
+                await self.async_disconnect()
+                return False
             if self._ble_device is None or self._ble_device.address.upper() != self._address:
                 self.failure_stage = 'discovery'
                 await self.async_disconnect()
