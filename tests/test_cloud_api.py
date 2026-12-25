@@ -64,7 +64,7 @@ def test_signed_reads(caplog):
     with patch.object(api, 'time', return_value=1700000000):
         asyncio.run(run())
     history = ('/v2.0/cloud/thing/example-lock/report-logs?codes=unlock_fingerprint,'
-               'unlock_password,unlock_card,unlock_ble,alarm_lock&end_time=200&')
+               'unlock_password,unlock_card,unlock_ble,alarm_lock,lock_motor_state&end_time=200&')
     paths = ['/v1.0/token?grant_type=1', '/v1.0/devices/example-lock',
              '/v2.0/cloud/thing/example-lock/shadow/properties',
              history + 'size=50&start_time=100',
@@ -73,8 +73,8 @@ def test_signed_reads(caplog):
         '3C23B996D465F1669A8CE5FAD7440EF16D1D641500A0AE478B808C9BE4BD473C',
         '67F1FCD22A3F4BB727393D72EA2390E0BDE5D46D488BF00873D74F5074E1FF56',
         '787B0F6A03EFF0581336D1E15991513CE242C77175C9FB734C1386FEFBF5FE15',
-        '2CF4E6A03DCC3B542B1925D842B3691EC39F5F9ED7F3EF9E23DBE7E07A4B74FA',
-        '07332A152B1B8D236817830EB0D7906B16E599463F180235D18E8F31B0AF61BB',
+        'BF883A19FD3559A937F06238EBAFF09B46A9579A0707E970822FF9C839FD9FD0',
+        '724AE5A345973BE4535FEF609FC2C499F633CF9F41697FA5EF043DBCD9A5ED37',
     ]
     for (url, options), i in zip(session.calls, [0, 1, 2, 3, 4, 0, 1], strict=True):
         assert url == 'https://openapi.tuyaeu.com' + paths[i]

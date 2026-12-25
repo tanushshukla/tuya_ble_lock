@@ -1,6 +1,7 @@
 """Validate dated developer reports and retain only sanitized activity."""
 
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 
 from .cloud_api import HISTORY_CODES
 from .observations import Observation
@@ -47,6 +48,7 @@ class ActivityWindow:
 
     def __init__(self) -> None:
         self._events: set[tuple[str, datetime]] = set()
+        self._motors: dict[datetime, str | None] = {}
         self.page_status = 'unavailable'
 
     def merge(self, device_id: str, result: dict, start_ms: int, end_ms: int) -> None:
@@ -67,12 +69,30 @@ class ActivityWindow:
             if code not in HISTORY_CODES or seen is None or not start <= seen <= end:
                 self.page_status = 'partial'
                 continue
+            if code == 'lock_motor_state':
+                value = row.get('value')
+                if value not in ('true', 'false'):
+                    self.page_status = 'partial'
+                    continue
+                direction = 'unlocked' if value == 'true' else 'locked'
+                # Keep conflicts until expiry so a replay cannot restore either side.
+                if self._motors.setdefault(seen, direction) != direction:
+                    self._motors[seen] = None
+                continue
             self._events.add((code, seen))
         self._prune(end)
+        if None in self._motors.values():
+            self.page_status = 'partial'
 
     def _prune(self, now: datetime) -> None:
         cutoff = now - _DAY
         self._events = {event for event in self._events if event[1] > cutoff}
+        self._motors = {t: value for t, value in self._motors.items() if t > cutoff}
+
+    def motor_reports(self, now: datetime) -> list[tuple[datetime, str]]:
+        """Newest first, before the private view's display limit."""
+        self._prune(now)
+        return sorted(((t, value) for t, value in self._motors.items() if value), reverse=True)
 
     def rows(self, now: datetime) -> list[dict]:
         """Return the newest twenty, breaking ties by ascending report code."""
@@ -92,4 +112,5 @@ class ActivityWindow:
 
     def next_expiry(self, now: datetime) -> datetime | None:
         self._prune(now)
-        return min((seen + _DAY for _, seen in self._events), default=None)
+        oldest = min(chain(self._motors, (seen for _, seen in self._events)), default=None)
+        return oldest + _DAY if oldest else None

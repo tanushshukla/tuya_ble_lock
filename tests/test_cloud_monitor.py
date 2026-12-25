@@ -140,6 +140,31 @@ async def setup(path, intervals=(15,), loading=False):
     assert not clock.timers
 
 
+def test_motor_only_history_outage(tmp_path):
+    async def run():
+        async with setup(tmp_path, (0, 0)) as s:
+            first, sibling = s.monitors
+            async def history(device, start, end, cursor):
+                return dict(device_id=device, has_more=not cursor, last_row_key='next', logs=[
+                    dict(code='lock_motor_state', event_time=start+60000, value='false' if cursor else 'true'),
+                    dict(code='lock_motor_state', event_time=start+62000, value='true')])
+            s.api.history = history
+            await first.async_refresh()
+            assert s.state['cloud_coverage'] == 'partial' and not s.state['cloud_activity']
+            assert s.state['motor_report'] == 0 and s.state['mechanism'] is None
+            assert sibling.private_reports()['motors'] == '—'
+            assert first.private_reports()['locked'] == '—'
+            assert first.private_reports()['motors'].count('unlocked') == 1
+            s.api.errors['detail', 'offline'] = CloudError('network')
+            await first.async_refresh()
+            assert s.state['cloud_coverage'] == 'unavailable'
+            await s.clock.advance(60)
+            assert first.report_lifetime(s.clock.now) == 2
+            await s.clock.advance(2)
+            assert not s.clock.timers and first.private_reports()['motors'] == '—'
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('minutes', [0, 15])
 def test_cycle(tmp_path, minutes, caplog):
     async def run():

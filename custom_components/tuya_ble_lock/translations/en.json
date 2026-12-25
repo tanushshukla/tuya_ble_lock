@@ -50,7 +50,7 @@
       },
       "reports": {
         "title": "Private cloud reports",
-        "description": "Unlock method report: {latest}\n\nAlarm report: {alert}\n\nLatest reports (up to 20 in 24 hours, UTC):\n\n{reports}\n\nReports may be delayed or incomplete. A dash means no retained report. Submit to close."
+        "description": "Past 24 hours (UTC). Reports can be delayed and have gaps, especially offline. A dash means no retained report.\n\n**Access and alarms**\n\nUnlock method report: {latest}\n\nAlarm report: {alert}\n\nLatest access and alarm reports (up to 20):\n\n{reports}\n\n**Outside handle motor reports**\n\nLast locked report: {locked}\n\nLast unlocked report: {unlocked}\n\nLatest motor reports (up to 20). Values may repeat. Reports do not prove transitions or current state.\n\n{motors}\n\nSubmit to close."
       },
       "bind": {
         "title": "Official account and EU project",
@@ -88,6 +88,14 @@
       "cloud_last_sync": { "name": "Last complete cloud sync" },
       "battery_report_time": { "name": "Battery report time" },
       "motor_report_time": { "name": "Motor report time" },
+      "last_reported_lock_state": {
+        "name": "Last reported lock state",
+        "state": { "locked": "Reported locked", "unlocked": "Reported unlocked" }
+      },
+      "motor_report_recency": {
+        "name": "Motor report recency",
+        "state": { "recent": "Under 15 minutes old", "older": "15 minutes old or older" }
+      },
       "mechanism": { "name": "Lock mechanism" },
       "handle": { "name": "Handle engagement" },
       "door": { "name": "Door position" },

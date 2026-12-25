@@ -16,7 +16,8 @@ from .cloud_identity import valid_device_id
 
 _HOST = 'https://openapi.tuyaeu.com'
 _EMPTY_HASH = hashlib.sha256(b'').hexdigest()
-HISTORY_CODES = ('unlock_fingerprint', 'unlock_password', 'unlock_card', 'unlock_ble', 'alarm_lock')
+HISTORY_CODES = ('unlock_fingerprint', 'unlock_password', 'unlock_card', 'unlock_ble',
+                 'alarm_lock', 'lock_motor_state')
 _ERRORS = {'1106': 'permission', '40001900': 'permission',
            '28841002': 'plan', '28841101': 'plan', '1010': 'token', '1011': 'token'}
 

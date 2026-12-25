@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
 from homeassistant.const import PERCENTAGE
+from homeassistant.core import callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util.dt import utcnow
 
+from .cloud_monitor import call_later
 from .entity import TuyaBLELockEntity, register_cloud_entities
 from .models import TuyaBLELockData
 from .observations import REPORT_TIMES
@@ -16,7 +19,9 @@ _CLOUD_KEYS = ('cloud_status', 'cloud_coverage', 'cloud_last_sync', *REPORT_TIME
 
 def _cloud_entities(coordinator, entry):
     return [*(MonitorDiagnostic(coordinator, entry, key) for key in _CLOUD_KEYS),
-            CloudActivity(coordinator, entry, 'cloud_activity')]
+            CloudActivity(coordinator, entry, 'cloud_activity'),
+            ReportedLockState(coordinator, entry, 'last_reported_lock_state'),
+            MotorRecency(coordinator, entry, 'motor_report_recency')]
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -110,6 +115,61 @@ class MonitorDiagnostic(TuyaBLELockEntity, SensorEntity):
     @property
     def native_value(self):
         return self.coordinator.state[self._attr_translation_key]
+
+
+class ReportedLockState(MonitorDiagnostic):
+    """Only the dated, reconciled outside-handle report."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ['locked', 'unlocked']
+
+    @property
+    def native_value(self):
+        state = self.coordinator.state
+        if state.get('motor_report_time') is not None:
+            return {0: 'locked', 1: 'unlocked'}.get(state.get('motor_report'))
+        return None
+
+
+class MotorRecency(MonitorDiagnostic):
+    """Age band only. A single local timer follows the observed time."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ['recent', 'older']
+    _timer = None
+
+    async def async_added_to_hass(self):
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel)
+        self._update_age()
+
+    @callback
+    def _cancel(self):
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+
+    def _update_age(self):
+        self._cancel()
+        state = self.coordinator.state
+        seen = state.get('motor_report_time')
+        self._attr_native_value = None
+        if seen is None or state.get('motor_report') is None:
+            return
+        remaining = 15 * 60 - (utcnow() - seen).total_seconds()
+        self._attr_native_value = 'older'
+        if remaining > 0:
+            self._attr_native_value = 'recent'
+            self._timer = call_later(remaining, self._handle_coordinator_update)
+
+    @callback
+    def _handle_coordinator_update(self):
+        self._update_age()
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self):
+        return self._attr_native_value
 
 
 class CloudActivity(MonitorDiagnostic):

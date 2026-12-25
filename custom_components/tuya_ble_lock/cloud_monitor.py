@@ -271,7 +271,13 @@ class CloudMonitor:
         method, seen = self._window.latest_method(now)
         alarm = self._window.latest_alarm(now)
         rows = self._window.rows(now)
+        motors = self._window.motor_reports(now)
+        latest = {}
+        for stamp, direction in motors:
+            latest.setdefault(direction, stamp)
         return {
+            **{key: latest[key].isoformat() if key in latest else '—' for key in ('locked', 'unlocked')},
+            'motors': '\n\n'.join(f'{value} · {t.isoformat()}' for t, value in motors[:20]) or '—',
             'latest': f'{method} · {seen.isoformat()}' if seen else '—',
             'alert': alarm.isoformat() if alarm else '—',
             'reports': '\n\n'.join(f"{r['type']} · {r['timestamp']}" for r in rows) or '—',

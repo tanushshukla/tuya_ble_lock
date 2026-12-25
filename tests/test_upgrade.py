@@ -156,6 +156,7 @@ def test_enabled_upgrade_reload(tmp_path):
             ids = {row.unique_id: row.id for row in
                    er.async_entries_for_config_entry(registry, s.entry.entry_id)}
             assert f'{MAC}_cloud_refresh' in ids
+            assert f'{MAC}_last_reported_lock_state' in ids and f'{MAC}_motor_report_recency' in ids
             await s.monitors[0].async_refresh()
             assert len(s.api.calls) == 3
             s.api.calls.clear()

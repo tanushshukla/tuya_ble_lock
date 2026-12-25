@@ -72,11 +72,17 @@ async def confirm(s, result):
     return out
 
 
-@pytest.mark.parametrize('action', ['expiry', 'disable', 'reload', 'timeout'])
+@pytest.mark.parametrize('action', ['expiry', 'motor', 'disable', 'reload', 'timeout'])
 def test_cached_reports(tmp_path, action):
     async def run():
         async with options(tmp_path) as s:
             await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            if action == 'motor':
+                async def history(device, start, end, cursor):
+                    return dict(device_id=device, has_more=False, logs=[
+                        dict(code='lock_motor_state', value='true', event_time=start+60000),
+                        dict(code='lock_motor_state', value='false', event_time=start+62000)])
+                s.api.history = history
             if action == 'timeout':
                 async def history(device, start, end, cursor):
                     return dict(device_id=device, has_more=False,
@@ -88,8 +94,17 @@ def test_cached_reports(tmp_path, action):
             await flow.async_configure(fid, {'mac': MAC})
             await flow.async_configure(fid, {'enabled': True, 'show_reports': True})
             handler = flow._progress[fid]
-            assert 'unlock_card' in str(handler.cur_step)
-            if action == 'timeout':
+            if action == 'motor':
+                rows = handler.cur_step['description_placeholders']['motors']
+                assert rows.splitlines()[0].startswith('locked · 2025-01-01T00:01:02')
+                assert 'unlocked · 2025-01-01T00:01:00' in rows
+            else:
+                assert 'unlock_card' in str(handler.cur_step)
+            if action == 'motor':
+                await s.clock.advance(60)
+                assert fid not in flow._progress and '00:01:02' not in str(handler.cur_step)
+                await s.clock.advance(2)
+            elif action == 'timeout':
                 await s.clock.advance(30)
                 await flow.async_configure(fid)
                 await s.clock.advance(270)
@@ -186,7 +201,7 @@ def test_rapid_toggle_inflight_add(tmp_path, reload):
             runtime = s.entry.runtime_data
 
             async def delayed(platform, entities, *args, **kwargs):
-                if len(entities) == 6:
+                if len(entities) == 8:
                     entered.set()
                     await release.wait()
                 await add(platform, entities, *args, **kwargs)
@@ -228,7 +243,7 @@ def test_dynamic_partial_failures(tmp_path):
             attempts = []
 
             async def partial(platform, entities, *args, **kwargs):
-                if len(entities) == 6 and not attempts:
+                if len(entities) == 8 and not attempts:
                     attempts.append('add')
                     await add(platform, entities[:2], *args, **kwargs)
                     raise RuntimeError('private-add')
@@ -495,7 +510,7 @@ def test_dynamic_entities_no_ble(tmp_path):
                   patch('custom_components.tuya_ble_lock.coordinator.TuyaBLELockCoordinator.async_one_shot_status') as startup):
                 await confirm(s, await prepare(s, minutes=0, project=PROJECT))
                 enabled = rows()
-                assert len(enabled) == len(original) + 7
+                assert len(enabled) == len(original) + 9
                 await confirm(s, await prepare(s, minutes=5))
                 assert rows() == enabled
                 await prepare(s, MAC, None)

@@ -66,8 +66,16 @@ after initial validation.
 
 Reports may be delayed until Smart Life syncs. Compare report times with the
 app. Battery and raw motor reports can come from BLE or the developer API.
+For selected locks, **Last reported lock state** uses the reconciled, dated
+DP 47 reading for the outside handle (0 = locked, 1 = unlocked). Missing,
+undated or conflicting readings show unknown. Use Home Assistant's relative
+display of **Motor report time** for age. **Motor report recency** changes
+locally at 15 minutes, the default polling interval, without another request.
+This fixed age band applies even in manual mode. A recent reading can already
+be out of date. It cannot establish current lock state or door position.
+
 The last complete sync advances only after both shadow fields and complete
-history succeed. The activity count covers up to 20 newest displayed rows
+history succeed. The activity count covers up to 20 newest access and alarm rows
 in the preceding 24 hours. Coverage is partial when the two-page limit (50
 records per page) truncates results or some history cannot be verified.
 Unavailable history without retained rows shows unknown; a complete empty
@@ -80,6 +88,14 @@ To see individual reports, open **Configure**, select the lock, check
 history without contacting the cloud or saving settings. The snapshot shows
 only report types and UTC times. It includes the latest unlock method report
 and alarm report time even when they fall outside the 20 displayed rows.
+The separate motor section shows the newest 20 motor reports and the latest
+locked and unlocked report times from the full retained 24-hour window.
+These timestamps stay private. The shared two-page query can capture a short
+automatic relock between polls, but offline gaps and busy periods can hide
+reports. Repeated values are separate reports when dated differently. No
+transition is inferred. Contradictory values at one millisecond are omitted
+and mark coverage partial. History never replaces the reconciled reading.
+
 Close the view when finished. Reopen it for an updated snapshot. Home Assistant
 discards the server-side view after five minutes, at the first history expiry,
 or when the lock's reports are withdrawn, whichever comes first. It cannot
@@ -162,12 +178,14 @@ both that version and its matching backup. Removing code alone can leave
 registry rows and project data behind.
 
 In a disposable Core installation, `0.3.0b1` (`88f410a`) had 11 active
-entities. This candidate retained all 11 by default and exposed 18 with
+entities. The earlier cloud candidate retained all 11 by default and exposed 18 with
 one manually selected cloud binding, including after restart. Restoring
 the beta and matching backup returned to 11. Original entity IDs, registry
 IDs, device and entry associations were unchanged. Tests used synthetic
 data, no live connections and observed no control dispatches. This checks
 local setup and rollback only; HACS and live operation remain unverified.
+The two additional reporting diagnostics bring the selected lock to 20
+active entities in offline tests. The default remains 11.
 
 ### Earlier BLE upgrade exercise
 

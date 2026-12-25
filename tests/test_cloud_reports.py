@@ -50,6 +50,39 @@ def event(code, time=END):
     return {'code': code, 'event_time': time, 'value': 'discard-me'}
 
 
+def motor(value, time=END):
+    return dict(event('lock_motor_state', time), value=value)
+
+
+@pytest.mark.parametrize('bad', [True, False, 1, 0, 'True', ' false', '1', None, [], {}])
+def test_motor_validation(bad):
+    window = ActivityWindow()
+    window.merge('example', page(motor(bad)), START, END)
+    assert window.page_status == 'partial'
+    window.merge('example', page(motor('true', END+1), motor('false', START-1),
+                                 dict(motor('false'), device_id='other')), START, END)
+    assert window.motor_reports(NOW) == []
+
+
+def test_motor_conflict_across_pages_and_replays():
+    window = ActivityWindow()
+    locked = motor('false', START+1)
+    window.merge('example', page(locked, locked, motor('true')), START, END)
+    assert window.page_status == 'complete'
+    assert window.motor_reports(NOW) == [(NOW, 'unlocked'), (NOW-timedelta(days=1)+MS, 'locked')]
+    assert not window.rows(NOW) and window.latest_method(NOW) == (None, None)
+    assert window.latest_alarm(NOW) is None
+    for row in (motor('true', START+1), locked):
+        window.merge('example', page(row), START, END)
+        assert window.page_status == 'partial'
+        assert window.motor_reports(NOW) == [(NOW, 'unlocked')]
+    assert window.next_expiry(NOW) == NOW + MS
+    window.merge('example', page(), START+1, END+1)
+    assert window.page_status == 'complete'
+    assert window.motor_reports(NOW+timedelta(days=1)) == []
+    assert window.next_expiry(NOW+timedelta(days=1)) is None
+
+
 def test_history_window():
     window = ActivityWindow()
     assert window.page_status == 'unavailable'
