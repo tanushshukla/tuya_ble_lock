@@ -90,7 +90,7 @@ class B208Tests(unittest.TestCase):
             SEC_SESSION_KEY=5,
             SEC_NONE=0,
         )
-        session = SimpleNamespace(_monitor_only=True, _keys={})
+        session = SimpleNamespace(_monitor_only=True, _keys={}, _login_flag=4, _session_flag=5)
         for cmd, flag in [(2, 5), (0, 0), (1, 4)]:
             with self.assertRaises(PermissionError):
                 asyncio.run(send(session, cmd, b"", flag))
@@ -99,7 +99,7 @@ class B208Tests(unittest.TestCase):
         seen = []
         session = SimpleNamespace(
             _monitor_only=True,
-            authenticated=False,
+            authenticated=False, _session_flag=5,
             _dp_report_callback=seen.extend,
             _extract_dps_from_frame=lambda f: [dict(id=8, raw=b"1")],
         )

@@ -3,7 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -138,6 +138,21 @@ def test_beta_upgrade_preserves_entities(tmp_path):
             for entity_id in after_ids.values():
                 assert hass.states.get(entity_id) is not None
             assert writes == []
+    asyncio.run(run())
+
+
+def test_legacy_record_with_v2_advertisement_stops_before_gatt(tmp_path):
+    async def run():
+        async with installation(tmp_path) as (hass, entry, callbacks, writes):
+            coordinator = entry.runtime_data.coordinators[MAC]
+            with patch('custom_components.tuya_ble_lock.ble_session.establish_connection') as connect:
+                next(iter(callbacks))(SimpleNamespace(
+                    device=SimpleNamespace(address=MAC), connectable=True,
+                    service_data={hub.SERVICE_UUID: b'\x49\x0c\x00\x08' + b'x'*8}), None)
+                await hass.async_block_till_done(wait_background_tasks=True)
+                assert coordinator.state['failure_stage'] == 'security v2 credentials'
+                connect.assert_not_called()
+                assert not writes
     asyncio.run(run())
 
 

@@ -29,6 +29,26 @@ entry ID; a matching entry alone cannot prove continuing user permission.
 
 ## Bound BLE reconnect
 
+### Security V2 development branch (offline only)
+
+The pilot lock advertised a bound FD50 v4 identity with Security V2 enabled.
+The [TuyaOS frame control implementation](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_main.c#L736-L775)
+distinguishes support from enablement. The monitor remembers enablement for the
+session object's lifetime and retires an existing classic connection. With no
+explicit account selection or no matching credential pair, the failure stage
+is `security v2 credentials`. Refresh cannot provision credentials.
+
+With a matching selected account, the experimental path uses the two keys from
+the same runtime device following [TuyaOpen](https://github.com/tuya/TuyaOpen/blob/cd3b764643ba2b3f797dec8b4629b083cc081da1/src/tuya_cloud_service/ble/ble_cryption.c#L62-L78).
+It requires a bound device-info response and correlated, single-byte already-bound
+reply (2) under the V2 session flag. See the [reference firmware](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_data_handler.c#L1088-L1093).
+No new credentials are persisted. Synthetic transports demonstrate the expected
+exchange and filtering only. The pilot's official Tuya device cache lacked the
+second key; the separate Sharing SDK device-detail endpoint is unverified.
+No authenticated hardware result or control permission has been established.
+
+### Classic exchange in the diagnostic prerelease
+
 Tuya's [Device Pairing](https://developer.tuya.com/en/docs/iot-device-dev/bluetooth_software_map_bt_bonding?id=Kcmeabmo402en)
 and [Bluetooth lock reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
 require a prior binding and a key exchange before secure communication. A link

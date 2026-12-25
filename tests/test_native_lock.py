@@ -45,6 +45,7 @@ async def installation(tmp_path, *, grants=('lock', 'unlock'), product='0w6ulw3t
           patch.object(hub, 'DeviceStore', return_value=store),
           patch.object(hub, 'SharingAdapter', return_value=cloud),
           patch.object(hub.bluetooth, 'async_ble_device_from_address', return_value=Mock()),
+          patch.object(hub.bluetooth, 'async_last_service_info', return_value=None),
           patch.object(hub.bluetooth, 'async_register_callback', return_value=lambda: None),
           patch('custom_components.tuya_ble_lock.ble_session.TuyaBLELockSession', return_value=ble)):
         await hass.config_entries.async_add(entry)

@@ -133,7 +133,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         authenticated = self._session.authenticated
         stage = self._session.failure_stage
         if stage not in (None, 'discovery', 'identity', 'connect', 'characteristics',
-                         'subscribe', 'device info', 'reauthentication', 'disconnect'):
+                         'subscribe', 'device info', 'reauthentication', 'disconnect', 'security v2 credentials'):
             stage = 'other'
         self.state['failure_stage'] = stage
         self.state['ble_transport'] = 'authenticated' if authenticated else 'disconnected'

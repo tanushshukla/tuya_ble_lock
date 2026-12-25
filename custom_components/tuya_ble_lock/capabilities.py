@@ -5,6 +5,20 @@ from dataclasses import dataclass
 from .device_profiles import selected_device, valid_address
 
 
+def v2_material(entries, record, address, profile) -> bytes | None:
+    """Use one explicitly selected runtime record. Never store or log either key."""
+    if not Capabilities.for_target(record, address, entries, profile).binding_matches:
+        return None
+    entry = next(e for e in entries if e.entry_id == record['tuya_entry_id'])
+    device = entry.runtime_data.manager.device_map[record['device_id']]
+    values = [getattr(device, name, None) for name in ('sec_key', 'secKey', 'security_key', 'securityKey')]
+    keys = [value for value in values if value is not None]
+    if not keys or any(not isinstance(k, str) or not k.isascii() or not k.isprintable()
+                       or len(k) != 16 or k != keys[0] for k in keys):
+        return None
+    return (device.local_key + keys[0]).encode('ascii')
+
+
 def resolve_target(entries, entry_id: str, device_id: str) -> dict | None:
     """Return selected Tuya identity metadata without provisioning keys."""
     data = selected_device(entries, entry_id, device_id)

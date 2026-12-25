@@ -18,6 +18,7 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import (
     DOMAIN,
+    SERVICE_UUID,
     CONF_TUYA_EMAIL,
     CONF_TUYA_PASSWORD,
     CONF_TUYA_COUNTRY,
@@ -206,6 +207,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             monitor_only=profile.get('monitor_only', False),
             address=mac, record=dev_data, profile=profile,
         )
+        if ble_device and profile.get('monitor_only'):
+            info = bluetooth.async_last_service_info(hass, mac, connectable=True)
+            if info:
+                session.observe_fd50(info.service_data.get(SERVICE_UUID, b''))
         coordinator = TuyaBLELockCoordinator(
             hass, entry, mac, device_name, dev_data, ble_device, session, profile,
         )
@@ -229,10 +234,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _session=session,
             _coordinator=coordinator,
             _monitor=profile.get('monitor_only', False),
+            _address=mac.upper(),
         ) -> None:
             if _monitor and not service_info.connectable:
                 return
-            if _session.set_ble_device(service_info.device):
+            refresh = False
+            if _monitor and service_info.device.address.upper() == _address:
+                refresh = _session.observe_fd50(service_info.service_data.get(SERVICE_UUID, b''))
+            if _session.set_ble_device(service_info.device) or refresh:
                 entry.async_create_background_task(
                     hass, _coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',
                 )
