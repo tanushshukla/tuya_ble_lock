@@ -43,9 +43,15 @@ the same runtime device following [TuyaOpen](https://github.com/tuya/TuyaOpen/bl
 It requires a bound device-info response and correlated, single-byte already-bound
 reply (2) under the V2 session flag. See the [reference firmware](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_data_handler.c#L1088-L1093).
 No new credentials are persisted. Synthetic transports demonstrate the expected
-exchange and filtering only. The pilot's official Tuya device cache lacked the
-second key; the separate Sharing SDK device-detail endpoint is unverified.
-No authenticated hardware result or control permission has been established.
+exchange and filtering only. In the pilot, both the official Tuya device cache
+and the [Sharing SDK](https://github.com/tuya/tuya-device-sharing-sdk) individual
+device-detail response lacked a nonempty `sec_key`, `secKey`, `security_key` or
+`securityKey` field. The separate read-only diagnostic verified the device ID,
+UUID, product, category and local key matched before reporting absence. This
+finding applies to the tested account and device. It does not establish what
+other Tuya clients can access. No authenticated hardware result or control
+permission has been established. Repeating the same refresh cannot supply
+the missing credential.
 
 ### Classic exchange in the diagnostic prerelease
 
