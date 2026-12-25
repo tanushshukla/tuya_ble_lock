@@ -476,7 +476,13 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         self._pending = None
         try:
             self._validation = asyncio.create_task(self._validate(client, secret))
-            binding, api = await self._validation
+            detail, api = await self._validation
+            if not self._current():
+                return self.async_abort(reason='changed')
+            # Recheck live identity after the child yields control, with no await before save.
+            store = self._owner().device_store
+            binding = verify_binding(self._accounts(), store.devices, self._mac, self._account, detail, None)
+            del detail
         except asyncio.CancelledError:
             if self._removed and not asyncio.current_task().cancelling():
                 return self.async_abort(reason='changed')
@@ -492,8 +498,6 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         finally:
             self._validation = None
             self._clear()
-        if not self._current():
-            return self.async_abort(reason='changed')
         bindings = dict(self._bindings)
         bindings[self._mac] = dict(entry_id=binding.entry_id, device_id=binding.device_id,
                                    uid=binding.uid, minutes=self._minutes)
@@ -519,8 +523,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             except cloud.CloudError as exc:
                 project.limit(exc)
                 raise
-            binding = verify_binding(self._accounts(), store.devices, self._mac, self._account, detail, None)
-            return binding, api
+            return detail, api
 
     def _save(self, config, candidate=None):
         if asyncio.current_task().cancelling():

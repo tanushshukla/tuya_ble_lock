@@ -385,6 +385,36 @@ def test_identity_changed_during_detail(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('change', ['remove', 'rotate_key'])
+def test_first_binding_identity_changed_after_validation(tmp_path, caplog, change):
+    async def run():
+        async with options(tmp_path) as s:
+            devices = s.accounts[-1].runtime_data.manager.device_map
+            detail = s.api.detail
+
+            async def schedule_change(device):
+                result = await detail(device)
+                # Queue ahead of the parent's wakeup when the child finishes.
+                loop = asyncio.get_running_loop()
+                if change == 'remove':
+                    loop.call_soon(devices.pop, device)
+                else:
+                    loop.call_soon(setattr, devices[device], 'local_key', 'sample-key-54321')
+                return result
+
+            s.api.detail = schedule_change
+            before = deepcopy(dict(s.entry.data))
+            out = await confirm(s, await prepare(s, project=PROJECT))
+            assert out.get('reason') == 'identity'
+            assert s.entry.data == before
+            assert not s.entry.runtime_data.cloud_monitors
+            assert not s.entry.runtime_data.cloud_flows and not s.clock.timers
+            assert s.api.calls == [('detail', 'offline')]
+            assert 'sample-key-' not in str(out) + caplog.text
+            assert 'private-' not in caplog.text
+    asyncio.run(run())
+
+
 def test_validation_limit_applies_to_active_monitor(tmp_path):
     async def run():
         async with options(tmp_path) as s:
