@@ -1,0 +1,309 @@
+"""Optional, account-bound background reads for registered B208APRO locks."""
+
+import asyncio
+from copy import deepcopy
+from hashlib import sha256
+from time import monotonic
+from weakref import WeakKeyDictionary
+
+from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.util.dt import utcnow
+
+from .cloud_api import CloudAPI, CloudError
+from .cloud_identity import Binding, resolve_device_id, verify_binding
+from .cloud_reports import ActivityWindow, decode_shadow
+from .device_profiles import selected_device
+
+
+class _Project:
+    """Check cooldown inside the gate, including after waiting for a token read."""
+
+    def __init__(self):
+        self.gate = asyncio.Lock()
+        self.until = 0.0
+
+
+_projects = WeakKeyDictionary()
+_SUSPEND = ('permission', 'plan')
+
+
+def call_later(seconds, fn):
+    return asyncio.get_running_loop().call_later(seconds, fn)
+
+
+def _configured(config, mac):
+    row = config['bindings'][mac]
+    binding = Binding(mac, row['entry_id'], row['device_id'], row['uid'])
+    minutes = row.get('minutes', 15)
+    if (type(minutes) is not int or minutes not in (0, 5, 15, 30, 60)
+            or not all(isinstance(v, str) and v.strip() for v in
+                       (binding.entry_id, binding.device_id, binding.uid))):
+        raise ValueError
+    return binding, minutes
+
+
+def build_monitors(hass, entry):
+    """Populate runtime data before platform setup. No network or timers here."""
+    config = getattr(entry, 'data', {}).get('cloud_monitor')
+    if not isinstance(config, dict) or not isinstance(config.get('bindings'), dict):
+        return
+    data = entry.runtime_data
+    api = None
+    for mac, coordinator in data.coordinators.items():
+        if mac not in config['bindings'] or data.device_store.devices[mac].get('product_id') != '0w6ulw3t':
+            continue
+        try:
+            binding, minutes = _configured(config, mac)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if api is None:
+            try:
+                api = CloudAPI(async_get_clientsession(hass, verify_ssl=True),
+                               config.get('client_id'), config.get('secret'))
+            except CloudError:
+                return
+        data.cloud_monitors[mac] = CloudMonitor(hass, entry, coordinator, api, binding, minutes)
+
+
+class CloudMonitor:
+    """One generation per selected MAC; a withdrawn monitor cannot restart."""
+
+    def __init__(self, hass, entry, coordinator, api, binding: Binding, minutes: int):
+        self._hass, self._entry, self._coordinator = hass, entry, coordinator
+        self._api, self._binding = api, binding
+        self._project = _projects.setdefault(api, _Project())
+        self._interval = self._delay = minutes * 60
+        self._window = ActivityWindow()
+        self._task = self._poll = self._expiry = None
+        self._remove = []
+        self._started = self._ready = False
+        self._identity = None
+        self._credentials = self._project_stamp()
+        coordinator.clear_cloud_reports('idle')
+
+    def _project_stamp(self):
+        config = self._entry.data['cloud_monitor']
+        return sha256(repr((config['client_id'], config['secret'])).encode()).digest()
+
+    def start(self) -> None:
+        if self._started or self._api is None:
+            return
+        self._started = True
+        self._remove.append(async_dispatcher_connect(
+            self._hass, SIGNAL_CONFIG_ENTRY_CHANGED, self._changed))
+        self._remove.append(self._hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._stop))
+        self._check_start()
+
+    async def _stop(self, event):
+        await self.async_close()
+
+    @callback
+    def _changed(self, change, entry):
+        if entry is self._entry or entry.entry_id == self._binding.entry_id:
+            self._check_start()
+
+    def _check_start(self):
+        if not self._valid() or self._ready:
+            return
+        self._ready = True
+        automatic = [m for m in self._entry.runtime_data.cloud_monitors.values() if m._interval]
+        if self._interval:
+            self._schedule(automatic.index(self) * 2)
+
+    def _valid(self, detail=None) -> bool:
+        """Re-resolve every time control returns from the network and on expiry."""
+        if self._api is None:
+            return False
+        if self._task and self._task.cancelling():
+            # A transport may suppress CancelledError and return a response.
+            self._withdraw('unavailable')
+            return False
+        b = self._binding
+        try:
+            data = self._entry.runtime_data
+            config = self._entry.data['cloud_monitor']
+            if (self._coordinator._stopping or data.cloud_monitors.get(b.mac) is not self
+                    or data.coordinators.get(b.mac) is not self._coordinator
+                    or _configured(config, b.mac) != (b, self._interval // 60)
+                    or self._project_stamp() != self._credentials):
+                raise ValueError
+            entries = self._hass.config_entries.async_entries('tuya')
+            accounts = [e for e in entries if e.entry_id == b.entry_id]
+            if not self._ready and len(accounts) == 1:
+                state = accounts[0].state
+                if getattr(state, 'value', state) in ('not_loaded', 'setup_in_progress', 'setup_retry'):
+                    return False  # A config entry signal resumes startup, even in manual mode.
+            devices = data.device_store.devices
+            if resolve_device_id(entries, devices, b.mac, b.entry_id) != b.device_id:
+                raise ValueError
+            official = selected_device(entries, b.entry_id, b.device_id)
+            identity = sha256((official['uuid'] + official['local_key']).encode()).digest()
+            if self._identity is not None and identity != self._identity:
+                raise ValueError
+            self._identity = identity
+            if detail is not None and verify_binding(
+                    entries, devices, b.mac, b.entry_id, detail, b.uid) != b:
+                raise ValueError
+        except (AttributeError, LookupError, TypeError, ValueError, RuntimeError, PermissionError):
+            self._withdraw('identity')
+            return False
+        return True
+
+    def _withdraw(self, status):
+        if self._api is None:
+            return
+        self._api = self._identity = self._credentials = None
+        for remove in self._remove:
+            remove()
+        self._remove.clear()
+        for timer in (self._poll, self._expiry):
+            if timer:
+                timer.cancel()
+        self._poll = self._expiry = None
+        if self._task and self._task is not asyncio.current_task():
+            self._task.cancel()
+        self._window = ActivityWindow()
+        self._coordinator.clear_cloud_reports(status)
+
+    async def async_close(self) -> None:
+        self._withdraw('unavailable')
+        if self._task:
+            await asyncio.gather(self._task, return_exceptions=True)
+            self._task = None
+
+    def _schedule(self, delay):
+        if self._interval:
+            self._poll = call_later(delay, self._begin)
+
+    def _begin(self):
+        if not self._started or not self._valid():
+            return None
+        if self._task and not self._task.done():
+            return self._task
+        if self._poll:
+            self._poll.cancel()
+            self._poll = None
+        self._task = self._entry.async_create_background_task(
+            self._hass, self._cycle(), 'tuya_ble_lock_cloud', eager_start=False)
+        self._task.add_done_callback(self._finished)
+        return self._task
+
+    def _finished(self, task):
+        if task is self._task:
+            self._task = None
+            if task.cancelled():
+                self._withdraw('unavailable')
+
+    async def async_refresh(self) -> None:
+        if task := self._begin():
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+    async def _read(self, method, *args):
+        async with self._project.gate:
+            if not self._valid():
+                raise asyncio.CancelledError
+            if monotonic() < self._project.until:
+                raise CloudError('rate_limit')
+            failure = None
+            try:
+                result = await method(self._binding.device_id, *args)
+            except CloudError as exc:
+                failure = CloudError(exc.kind, exc.retry_after)
+            except Exception:
+                # Never let an unexpected transport exception reach HA's task logger.
+                failure = CloudError('network')
+            if not self._valid():
+                raise asyncio.CancelledError
+            if failure:
+                if failure.kind == 'rate_limit':
+                    delay = max(self._delay, failure.retry_after or 60)
+                    self._project.until = monotonic() + min(delay, 2**53)
+                raise failure
+            if not isinstance(result, dict):
+                raise CloudError('malformed')
+            return result
+
+    async def _history(self, window, errors):
+        end = int(utcnow().timestamp() * 1000)
+        start = end - 86400000
+        cursor = None
+        complete = True
+        for page in range(2):
+            try:
+                result = await self._read(self._api.history, start, end, cursor)
+            except CloudError as exc:
+                errors.append(exc.kind)
+                return 'partial' if page else 'unavailable'
+            window.merge(self._binding.device_id, result, start, end)
+            if window.page_status == 'unavailable':
+                return 'partial' if page else 'unavailable'
+            complete &= window.page_status == 'complete'
+            if result.get('has_more') is False:
+                return 'complete' if complete else 'partial'
+            key = result.get('last_row_key')
+            if (result.get('has_more') is not True or not isinstance(key, str)
+                    or not key.strip() or not key.isprintable() or key == cursor):
+                return 'partial'
+            cursor = key
+            del result
+        return 'partial'
+
+    async def _cycle(self):
+        errors = []
+        reports = ()
+        coverage = 'unavailable'
+        window = deepcopy(self._window)
+        try:
+            detail = await self._read(self._api.detail)
+            if not self._valid(detail):
+                return
+            del detail
+            try:
+                shadow = await self._read(self._api.shadow)
+                reports = decode_shadow(self._binding.mac, shadow, utcnow())
+                del shadow
+            except CloudError as exc:
+                errors.append(exc.kind)
+            coverage = await self._history(window, errors)
+        except CloudError as exc:
+            errors.append(exc.kind)
+        if not self._valid():
+            return
+        self._window = window
+        state = self._coordinator.state
+        complete = (coverage == 'complete' and
+                    {r.field for r in reports} == {'battery_percent', 'motor_report'})
+        suspended = next((kind for kind in errors if kind in _SUSPEND), None)
+        if complete:
+            state['cloud_last_sync'] = utcnow()
+            self._delay = self._interval
+            status = 'ok'
+        else:
+            self._delay = min(3600, self._delay * 2)
+            status = suspended or ('rate_limit' if 'rate_limit' in errors else
+                                   'partial' if reports or coverage != 'unavailable' else 'unavailable')
+        state.update(cloud_status=status, cloud_coverage=coverage)
+        for report in reports:
+            self._coordinator._accept_observation(report)
+        self._publish_activity()
+        if not suspended and self._api is not None:
+            self._schedule(max(self._delay, self._project.until - monotonic()))
+
+    def _publish_activity(self):
+        if not self._valid():
+            return
+        if self._expiry:
+            self._expiry.cancel()
+            self._expiry = None
+        now = utcnow()
+        method, seen = self._window.latest_method(now)
+        self._coordinator.state.update(
+            cloud_activity=self._window.rows(now), cloud_method=method,
+            cloud_method_time=seen, cloud_alarm_time=self._window.latest_alarm(now))
+        if deadline := self._window.next_expiry(now):
+            self._expiry = call_later((deadline - now).total_seconds(), self._publish_activity)
+        self._coordinator.async_update_listeners()

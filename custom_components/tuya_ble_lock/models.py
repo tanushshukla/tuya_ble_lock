@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
+    from .cloud_monitor import CloudMonitor
     from .coordinator import TuyaBLELockCoordinator
     from .credential_store import CredentialStore
     from .device_store import DeviceStore
@@ -21,6 +22,7 @@ class TuyaBLELockData:
     coordinators: dict[str, TuyaBLELockCoordinator] = field(default_factory=dict)
     platforms: list = field(default_factory=list)
     sharing: dict[str, SharingAdapter] = field(default_factory=dict)
+    cloud_monitors: dict[str, CloudMonitor] = field(default_factory=dict)
 
 
 @dataclass

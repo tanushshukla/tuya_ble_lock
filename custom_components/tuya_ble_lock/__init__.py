@@ -24,6 +24,7 @@ from .const import (
     CONF_TUYA_REGION,
 )
 from .credential_store import CredentialStore
+from .cloud_monitor import build_monitors
 from .device_store import DeviceStore
 from .device_profiles import async_load_profile
 from .models import TuyaBLELockData
@@ -265,12 +266,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.runtime_data = runtime_data
     hass.data[DOMAIN]["device_store"] = device_store
 
-    await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    monitors = runtime_data.cloud_monitors
+    try:
+        build_monitors(hass, entry)
+        await hass.config_entries.async_forward_entry_setups(entry, platforms)
+        for monitor in monitors.values():
+            monitor.start()
+    except BaseException:
+        await asyncio.gather(*(monitor.async_close() for monitor in monitors.values()))
+        raise
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data: TuyaBLELockData = entry.runtime_data
+    monitors = getattr(data, 'cloud_monitors', {})
     # Block new work on every lock before waiting for any one connection.
     for coordinator in data.coordinators.values():
         coordinator._stopping = True
@@ -278,5 +288,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.async_shutdown() if hasattr(coordinator, 'async_shutdown')
         else coordinator._session.async_disconnect()
         for coordinator in data.coordinators.values()
-    ))
+    ), *(monitor.async_close() for monitor in monitors.values()))
     return await hass.config_entries.async_unload_platforms(entry, data.platforms)

@@ -169,11 +169,15 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         return changed
 
     @callback
-    def clear_cloud_reports(self) -> None:
+    def clear_cloud_reports(self, status: str = 'unavailable') -> None:
         """Withdraw cloud data while preserving independent local readings."""
-        if self._monitor and not self._stopping:
+        if self._monitor:
             self.evidence.clear_developer()
-            if self._sync_reports():
+            self._sync_reports()
+            self.state.update(cloud_status=status, cloud_coverage='unavailable',
+                              cloud_last_sync=None, cloud_activity=[], cloud_method=None,
+                              cloud_method_time=None, cloud_alarm_time=None)
+            if not self._stopping:
                 self.async_update_listeners()
 
     @callback

@@ -1,0 +1,306 @@
+"""Offline scheduling and withdrawal tests with disposable HA entries."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import pytest
+from homeassistant.config_entries import ConfigEntryChange, SIGNAL_CONFIG_ENTRY_CHANGED
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+from custom_components.tuya_ble_lock.cloud_api import CloudError
+from custom_components.tuya_ble_lock.device_store import DeviceStore
+from test_upgrade import BETA, MAC, installation
+
+
+class Clock:
+    now = datetime(2025, 1, 2, tzinfo=UTC)
+    elapsed = 0
+
+    def __init__(self):
+        self.timers = {}
+
+    def later(self, seconds, callback):
+        self.timers[callback] = self.elapsed + seconds
+        return NS(cancel=lambda: self.timers.pop(callback, None))
+
+    @property
+    def delays(self):
+        return sorted(t - self.elapsed for t in self.timers.values())
+
+    async def advance(self, seconds):
+        self.elapsed += seconds
+        self.now += timedelta(seconds=seconds)
+        for fn, deadline in list(self.timers.items()):
+            if deadline <= self.elapsed:
+                del self.timers[fn]
+                fn()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+
+class Transport:
+    cursor = None
+    more = False
+    duplicate = False
+    pause = None
+
+    def __init__(self, clock, details):
+        self.clock, self.details = clock, details
+        self.calls, self.errors = [], {}
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def request(self, name, device, *args):
+        self.calls.append((name, device, *args))
+        if self.pause == name:
+            self.entered.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                pass  # Simulate a transport returning a late result during teardown.
+        if error := self.errors.get((name, device)):
+            raise error
+
+    async def detail(self, device):
+        await self.request('detail', device)
+        return self.details[device].copy()
+
+    async def shadow(self, device):
+        await self.request('shadow', device)
+        ms = int(self.clock.now.timestamp() * 1000)
+        battery = dict(dp_id=8, code='residual_electricity', time=ms, value=82)
+        motor = dict(dp_id=47, code='lock_motor_state', time=ms, value=False)
+        return dict(properties=[battery, battery if self.duplicate else motor])
+
+    async def history(self, device, start, end, cursor):
+        await self.request('second' if cursor else 'history', device, start, end, cursor)
+        return dict(device_id=device, has_more=self.more, last_row_key=self.cursor,
+                    logs=[dict(code='unlock_card' if device == 'offline' else 'alarm_lock',
+                               event_time=start + 60000, value='private-record')])
+
+
+@asynccontextmanager
+async def setup(path, intervals=(15,), loading=False):
+    from custom_components.tuya_ble_lock import cloud_monitor as cm
+
+    records, bindings, details = {}, {}, {}
+    for i, minutes in enumerate(intervals):
+        device = f'offline{i}' if i else 'offline'
+        mac = f'02:00:00:00:00:{6+i:02X}'
+        records[mac] = dict(BETA, uuid=f'synthetic-uuid{6+i:02}',
+                            virtual_id=device.encode().ljust(22, b'\0').hex())
+        details[device] = dict(id=device, category='jtmspro', uid='private-user',
+                               uuid=records[mac]['uuid'], product_id='0w6ulw3t',
+                               local_key='sample-key-12345')
+        bindings[mac] = dict(entry_id='account', device_id=device, uid='private-user')
+        if minutes != 15:
+            bindings[mac]['minutes'] = minutes
+    manager = NS(device_map={k: NS(**v) for k, v in details.items()})
+    account = NS(entry_id='account', domain='tuya', runtime_data=NS(manager=manager),
+                 state='setup_in_progress' if loading else 'loaded')
+    clock = Clock()
+    api = Transport(clock, details)
+    async def load_locks(store):
+        store._data = {'devices': records}
+
+    async with installation(path) as (hass, entry, _, _):
+        assert not entry.runtime_data.cloud_monitors
+        entries = hass.config_entries.async_entries
+        forward = hass.config_entries.async_forward_entry_setups
+
+        async def check_forward(hub, platforms):
+            assert set(hub.runtime_data.cloud_monitors) == set(bindings)
+            assert not api.calls and not clock.timers
+            await forward(hub, platforms)
+
+        config = dict(client_id='private-client', secret='private-secret', bindings=bindings)
+        hass.config_entries.async_update_entry(entry, data={'cloud_monitor': config})
+        with (patch.object(cm, 'CloudAPI', return_value=api) as client,
+              patch.object(DeviceStore, 'async_load', load_locks),
+              patch.object(cm, 'async_get_clientsession', return_value=object()),
+              patch.object(cm, 'utcnow', lambda: clock.now),
+              patch.object(cm, 'monotonic', lambda: clock.elapsed),
+              patch.object(cm, 'call_later', clock.later),
+              patch.object(hass.config_entries, 'async_entries',
+                           lambda domain=None, **kw: [account] if domain == 'tuya' else entries(domain, **kw)),
+              patch.object(hass.config_entries, 'async_forward_entry_setups', check_forward)):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            assert client.call_count == 1
+            data = entry.runtime_data
+            yield NS(clock=clock, api=api, monitors=list(data.cloud_monitors.values()),
+                     state=data.coordinators[MAC].state, data=data, hass=hass, entry=entry,
+                     account=account, bindings=bindings)
+        hass.config_entries.async_update_entry(entry, data={})
+        assert await hass.config_entries.async_reload(entry.entry_id)
+    assert not clock.timers
+
+
+@pytest.mark.parametrize('minutes', [0, 15])
+def test_cycle(tmp_path, minutes, caplog):
+    async def run():
+        async with setup(tmp_path, (minutes,)) as s:
+            api, clock, state = s.api, s.clock, s.state
+            refresh = s.monitors[0].async_refresh
+            await clock.advance(0)
+            if minutes:
+                assert len(api.calls) == 3 and clock.delays == [60, 900]
+            else:
+                assert not api.calls and not clock.timers
+                await asyncio.gather(refresh(), refresh())
+                assert len(api.calls) == 3 and clock.delays == [60]
+            sync = state['cloud_last_sync']
+            assert sync == clock.now and state['cloud_coverage'] == 'complete'
+            assert state['battery_percent'] == 82 and state['motor_report'] == 0
+            assert state['cloud_method'] == 'unlock_card' and not state['last_contact']
+            assert 'private' not in repr(state) + caplog.text
+            await clock.advance(1)
+            api.more = True
+            await refresh()
+            assert state['cloud_coverage'] == 'partial' and len(api.calls) == 6
+            api.cursor = 'private-cursor'
+            await refresh()
+            assert state['cloud_coverage'] == 'partial' and len(api.calls) == 10
+            assert api.calls[-1][2:4] == api.calls[-2][2:4]
+            assert api.calls[-1][3] - api.calls[-1][2] == 86400000
+            api.more, api.duplicate = False, True
+            await refresh()
+            assert state['cloud_coverage'] == 'complete' and state['cloud_last_sync'] == sync
+            api.errors['shadow', 'offline'] = CloudError('timeout')
+            await refresh()
+            assert state['cloud_coverage'] == 'complete' and state['cloud_last_sync'] == sync
+            api.errors = {('history', 'offline'): CloudError('network')}
+            await clock.advance(1)
+            await refresh()
+            assert state['cloud_coverage'] == 'unavailable' and state['cloud_activity']
+            assert state['battery_report_time'] == clock.now and state['cloud_last_sync'] == sync
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind', ['permission', 'plan'])
+def test_outage(tmp_path, kind):
+    async def run():
+        async with setup(tmp_path) as s:
+            refresh = s.monitors[0].async_refresh
+            await s.clock.advance(0)
+            s.api.errors['detail', 'offline'] = CloudError('network')
+            for delay in (1800, 3600, 3600):
+                await refresh()
+                assert s.clock.delays == [60, delay]
+            s.api.errors['detail', 'offline'] = CloudError('rate_limit', 7200)
+            await refresh()
+            assert s.clock.delays == [60, 7200]
+            s.api.errors['detail', 'offline'] = CloudError(kind)
+            await s.clock.advance(7200)
+            assert not s.clock.delays and s.state['cloud_status'] == kind
+            s.api.errors.clear()
+            await refresh()
+            assert s.clock.delays == [60, 900]
+            s.api.errors['detail', 'offline'] = CloudError(kind)
+            await refresh()
+            assert s.clock.delays == [60] and s.state['cloud_activity']
+            await s.clock.advance(60)
+            assert not s.clock.delays and not s.state['cloud_activity']
+            assert s.state['cloud_method_time'] is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['detail', 'shadow', 'history', 'second'])
+@pytest.mark.parametrize('loss', ['account', 'disable', 'close', 'cancel'])
+def test_late_result(tmp_path, stage, loss):
+    async def run():
+        async with setup(tmp_path) as s:
+            await s.clock.advance(0)
+            m = s.monitors[0]
+            s.api.pause, s.api.more, s.api.cursor = stage, True, 'private-cursor'
+            task = asyncio.create_task(m.async_refresh())
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            if loss == 'account':
+                s.account.runtime_data.manager.device_map['offline'].local_key = 'sample-key-12346'
+            elif loss == 'disable':
+                s.bindings.clear()
+            elif loss == 'cancel':
+                m._task.cancel()
+            else:
+                await m.async_close()
+            s.api.release.set()
+            await task
+            assert s.api.calls[-1][0] == stage
+            assert not s.clock.timers and not s.state['cloud_activity']
+            assert s.state['battery_percent'] is s.state['cloud_last_sync'] is None
+            await m.async_close()
+            assert m._task is m._api is None
+    asyncio.run(run())
+
+
+def test_user_change_and_shutdown(tmp_path):
+    async def run():
+        async with setup(tmp_path, (15, 0)) as s:
+            await s.clock.advance(0)
+            first, second = s.monitors
+            await second.async_refresh()
+            other = list(s.data.coordinators.values())[1].state
+            s.api.details['offline']['uid'] = 'replacement'
+            await first.async_refresh()
+            assert s.state['cloud_status'] == 'identity' and not s.state['cloud_activity']
+            assert s.state['battery_percent'] is None and other['battery_percent'] == 82
+            s.api.details['offline']['uid'] = 'private-user'
+            await first.async_refresh()
+            assert s.state['battery_percent'] is None
+            s.hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+            await s.hass.async_block_till_done()
+            assert not s.clock.timers and other['battery_percent'] is None
+            assert second._api is second._task is None
+    asyncio.run(run())
+
+
+def test_five_locks(tmp_path):
+    async def run():
+        async with setup(tmp_path, (15, 5, 30, 60, 0), loading=True) as s:
+            await s.clock.advance(0)
+            assert not s.api.calls
+            s.account.state = 'loaded'
+            async_dispatcher_send(s.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.UPDATED, s.account)
+            await s.hass.async_block_till_done()
+            await s.clock.advance(0)
+            assert len(s.api.calls) == 3
+            for _ in range(3):
+                await s.clock.advance(min(s.clock.delays))
+            assert len(s.api.calls) == 12
+            assert s.clock.delays == [54, 56, 58, 60, 296, 894, 1798, 3600]
+            states = [c.state for c in s.data.coordinators.values()]
+            assert states[0]['cloud_method'] and not states[0]['cloud_alarm_time']
+            assert states[1]['cloud_alarm_time'] and not states[1]['cloud_method']
+            s.api.errors['detail', 'offline'] = CloudError('permission')
+            await s.monitors[0].async_refresh()
+            assert states[0]['cloud_status'] == 'permission' and states[1]['cloud_status'] == 'ok'
+            s.api.errors['shadow', 'offline1'] = CloudError('rate_limit', 7200)
+            await s.monitors[1].async_refresh()
+            count = len(s.api.calls)
+            await s.monitors[4].async_refresh()
+            await s.clock.advance(4000)
+            assert len(s.api.calls) == count and states[4]['cloud_last_sync'] is None
+            s.account.state = 'unload_in_progress'
+            async_dispatcher_send(s.hass, SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryChange.UPDATED, s.account)
+            await s.hass.async_block_till_done()
+            assert all(not state['cloud_activity'] and state['battery_percent'] is None for state in states)
+            assert not s.clock.timers
+    asyncio.run(run())
+
+
+def test_failure_after_close(tmp_path, caplog):
+    async def run():
+        async with setup(tmp_path, (0,)) as s:
+            m = s.monitors[0]
+            s.api.pause = 'shadow'
+            s.api.errors['shadow', 'offline'] = RuntimeError('private-error')
+            refresh = asyncio.create_task(m.async_refresh())
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            worker = m._task
+            await m.async_close()
+            await refresh
+            assert worker.cancelled() or worker.exception() is None
+            assert not s.clock.delays and 'private-error' not in caplog.text
+    asyncio.run(run())
