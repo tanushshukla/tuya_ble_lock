@@ -45,8 +45,12 @@
       },
       "settings": {
         "title": "Cloud reports",
-        "description": "Turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
-        "data": {"enabled": "Enable read-only EU cloud monitoring"}
+        "description": "View reports without saving, or turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
+        "data": {"enabled": "Enable read-only EU cloud monitoring", "show_reports": "View private reports only (ignore setting changes)"}
+      },
+      "reports": {
+        "title": "Private cloud reports",
+        "description": "Unlock method report: {latest}\n\nAlarm report: {alert}\n\nLatest reports (up to 20 in 24 hours, UTC):\n\n{reports}\n\nReports may be delayed or incomplete. A dash means no retained report. Submit to close."
       },
       "bind": {
         "title": "Official account and EU project",
@@ -60,7 +64,7 @@
     },
     "abort": {
       "unloaded": "Load the lock hub before configuring it.",
-      "reload_failed": "The hub could not reload. Check its status and reload it before continuing. Removed bindings stay removed.",
+      "closed": "Report view closed. No settings changed.",
       "no_locks": "Register a B208APRO first.",
       "already_off": "Monitoring is already off.",
       "changed": "The hub changed. Reopen Configure and try again.",
@@ -81,9 +85,6 @@
       "cloud_status": { "name": "Developer API status" },
       "cloud_coverage": { "name": "Cloud history coverage" },
       "cloud_last_sync": { "name": "Last complete cloud sync" },
-      "cloud_method": { "name": "Unlock method report" },
-      "cloud_method_time": { "name": "Unlock method report time" },
-      "cloud_alarm_time": { "name": "Alarm report time" },
       "battery_report_time": { "name": "Battery report time" },
       "motor_report_time": { "name": "Motor report time" },
       "mechanism": { "name": "Lock mechanism" },

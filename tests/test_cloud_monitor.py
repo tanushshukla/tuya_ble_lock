@@ -156,7 +156,7 @@ def test_cycle(tmp_path, minutes, caplog):
             sync = state['cloud_last_sync']
             assert sync == clock.now and state['cloud_coverage'] == 'complete'
             assert state['battery_percent'] == 82 and state['motor_report'] == 0
-            assert state['cloud_method'] == 'unlock_card' and not state['last_contact']
+            assert 'unlock_card' in s.monitors[0].private_reports()['latest'] and not state['last_contact']
             assert 'private' not in repr(state) + caplog.text
             await clock.advance(1)
             api.more = True
@@ -208,7 +208,7 @@ def test_outage(tmp_path, kind):
             assert s.clock.delays == [60] and s.state['cloud_activity']
             await s.clock.advance(60)
             assert not s.clock.delays and not s.state['cloud_activity']
-            assert s.state['cloud_method_time'] is None
+            assert s.monitors[0].private_reports()['latest'] == '—'
     asyncio.run(run())
 
 
@@ -276,8 +276,9 @@ def test_five_locks(tmp_path):
             assert len(s.api.calls) == 12
             assert s.clock.delays == [54, 56, 58, 60, 296, 894, 1798, 3600]
             states = [c.state for c in s.data.coordinators.values()]
-            assert states[0]['cloud_method'] and not states[0]['cloud_alarm_time']
-            assert states[1]['cloud_alarm_time'] and not states[1]['cloud_method']
+            first, second = (m.private_reports() for m in s.monitors[:2])
+            assert 'unlock_card' in first['latest'] and first['alert'] == '—'
+            assert second['alert'] != '—' and second['latest'] == '—'
             s.api.errors['detail', 'offline'] = CloudError('permission')
             await s.monitors[0].async_refresh()
             assert states[0]['cloud_status'] == 'permission' and states[1]['cloud_status'] == 'ok'

@@ -161,7 +161,7 @@ def test_enabled_upgrade_reload(tmp_path):
             s.api.calls.clear()
             assert await s.hass.config_entries.async_reload(s.entry.entry_id)
             assert original_ids(s.hass) == before
-            assert s.entry.runtime_data.coordinators[MAC].state['cloud_activity'] == []
+            assert s.entry.runtime_data.coordinators[MAC].state['cloud_activity'] == 0
             rows = er.async_entries_for_config_entry(registry, s.entry.entry_id)
             assert len(rows) == len(ids) and ids == {r.unique_id: r.id for r in rows}
             assert not s.api.calls

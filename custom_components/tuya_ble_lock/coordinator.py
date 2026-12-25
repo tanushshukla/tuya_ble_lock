@@ -175,8 +175,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self.evidence.clear_developer()
             self._sync_reports()
             self.state.update(cloud_status=status, cloud_coverage='unavailable',
-                              cloud_last_sync=None, cloud_activity=[], cloud_method=None,
-                              cloud_method_time=None, cloud_alarm_time=None)
+                              cloud_last_sync=None, cloud_activity=0)
             if not self._stopping:
                 self.async_update_listeners()
 

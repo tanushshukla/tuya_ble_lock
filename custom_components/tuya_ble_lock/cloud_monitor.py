@@ -42,6 +42,16 @@ def project_gate(hass, client_id):
     return projects.setdefault(sha256(client_id.encode()).digest(), _Project())
 
 
+def project_client(hass, entry, client_id, secret):
+    """Borrow the live project client for validation and new siblings."""
+    config = entry.data.get('cloud_monitor', {})
+    if (config.get('client_id'), config.get('secret')) == (client_id, secret):
+        for monitor in entry.runtime_data.cloud_monitors.values():
+            if monitor._api is not None:
+                return monitor._api
+    return CloudAPI(async_get_clientsession(hass, verify_ssl=True), client_id, secret)
+
+
 _SUSPEND = ('permission', 'plan')
 
 
@@ -81,15 +91,48 @@ def build_monitors(hass, entry):
             except CloudError:
                 return
         data.cloud_monitors[mac] = CloudMonitor(hass, entry, coordinator, api, binding, minutes)
+        coordinator.clear_cloud_reports('idle')
+
+
+def replace_monitor(hass, entry, mac, config, candidate):
+    """Commit the staged monitor and config synchronously."""
+    data = entry.runtime_data
+    updated = dict(entry.data)
+    if config:
+        updated['cloud_monitor'] = config
+    else:
+        updated.pop('cloud_monitor')
+    # No await from here. Drain cancelled reads separately; a late response
+    # cannot publish after withdrawal, even if its transport ignores cancellation.
+    hass.config_entries.async_update_entry(entry, data=updated)
+    old = data.cloud_monitors.pop(mac, None)
+    if old:
+        old.retire()
+    if candidate:
+        data.cloud_monitors[mac] = candidate
+        data.coordinators[mac].clear_cloud_reports('idle')
+        candidate.start()
+
+    def schedule(coro):
+        task = entry.async_create_task(hass, coro, 'tuya_ble_lock cloud update', eager_start=False)
+        data.cloud_tasks.add(task)
+        task.add_done_callback(data.cloud_tasks.discard)
+
+    if old:
+        schedule(old.async_close())
+    if bool(old) != bool(candidate):
+        for reconcile in data.cloud_platforms:
+            schedule(reconcile(mac))
 
 
 class CloudMonitor:
     """One generation per selected MAC; a withdrawn monitor cannot restart."""
 
-    def __init__(self, hass, entry, coordinator, api, binding: Binding, minutes: int):
+    def __init__(self, hass, entry, coordinator, api, binding: Binding, minutes: int, config=None):
         self._hass, self._entry, self._coordinator = hass, entry, coordinator
         self._api, self._binding = api, binding
-        self._project = project_gate(hass, entry.data['cloud_monitor']['client_id'])
+        config = config or entry.data['cloud_monitor']
+        self._project = project_gate(hass, config['client_id'])
         self._interval = self._delay = minutes * 60
         self._window = ActivityWindow()
         self._task = self._poll = self._expiry = None
@@ -98,11 +141,10 @@ class CloudMonitor:
         self._remove = []
         self._started = self._ready = False
         self._identity = None
-        self._credentials = self._project_stamp()
-        coordinator.clear_cloud_reports('idle')
+        self._credentials = self._project_stamp(config)
 
-    def _project_stamp(self):
-        config = self._entry.data['cloud_monitor']
+    @staticmethod
+    def _project_stamp(config):
         return sha256(repr((config['client_id'], config['secret'])).encode()).digest()
 
     def start(self) -> None:
@@ -148,7 +190,7 @@ class CloudMonitor:
             if (self._coordinator._stopping or data.cloud_monitors.get(b.mac) is not self
                     or data.coordinators.get(b.mac) is not self._coordinator
                     or _configured(config, b.mac) != (b, self._interval // 60)
-                    or self._project_stamp() != self._credentials):
+                    or self._project_stamp(config) != self._credentials):
                 raise ValueError
             entries = self._hass.config_entries.async_entries('tuya')
             accounts = [e for e in entries if e.entry_id == b.entry_id]
@@ -198,10 +240,27 @@ class CloudMonitor:
         self._window = ActivityWindow()
         self._coordinator.clear_cloud_reports(status)
 
-    async def async_close(self) -> None:
+    def retire(self) -> None:
         self._withdraw('unavailable')
+
+    async def async_close(self) -> None:
+        self.retire()
         if self._retired:
             await asyncio.gather(*self._retired, return_exceptions=True)
+
+    def private_reports(self):
+        """Read only the selected, still valid generation's unexpired window."""
+        if not self._valid():
+            return None
+        now = utcnow()
+        method, seen = self._window.latest_method(now)
+        alarm = self._window.latest_alarm(now)
+        rows = self._window.rows(now)
+        return {
+            'latest': f'{method} · {seen.isoformat()}' if seen else '—',
+            'alert': alarm.isoformat() if alarm else '—',
+            'reports': '\n\n'.join(f"{r['type']} · {r['timestamp']}" for r in rows) or '—',
+        }
 
     def _schedule(self, delay):
         if self._interval:
@@ -332,10 +391,7 @@ class CloudMonitor:
             self._expiry.cancel()
             self._expiry = None
         now = utcnow()
-        method, seen = self._window.latest_method(now)
-        self._coordinator.state.update(
-            cloud_activity=self._window.rows(now), cloud_method=method,
-            cloud_method_time=seen, cloud_alarm_time=self._window.latest_alarm(now))
+        self._coordinator.state['cloud_activity'] = len(self._window.rows(now))
         if deadline := self._window.next_expiry(now):
             self._expiry = call_later((deadline - now).total_seconds(), self._publish_activity)
         self._coordinator.async_update_listeners()

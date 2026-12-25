@@ -288,5 +288,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.async_shutdown() if hasattr(coordinator, 'async_shutdown')
         else coordinator._session.async_disconnect()
         for coordinator in data.coordinators.values()
-    ), *(monitor.async_close() for monitor in monitors.values()))
+    ), *(monitor.async_close() for monitor in monitors.values()), *getattr(data, 'cloud_tasks', ()))
     return await hass.config_entries.async_unload_platforms(entry, data.platforms)

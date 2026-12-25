@@ -1,6 +1,7 @@
 """Selected-device diagnostics through real HA platforms."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.helpers import entity_registry as er
@@ -34,20 +35,57 @@ def test_cloud_entities(tmp_path):
                                for c in fire.call_args_list)
             assert len(s.api.calls) == 3
             assert state('cloud_status').state == 'ok'
-            assert state('cloud_method').state == 'unlock_card'
-            assert state('cloud_alarm_time').state == 'unknown'
-            for key in ('battery_report_time', 'motor_report_time', 'cloud_last_sync',
-                        'cloud_method_time'):
+            for key in ('battery_report_time', 'motor_report_time', 'cloud_last_sync'):
                 assert state(key).attributes['device_class'] == 'timestamp'
                 assert state(key).state.startswith('2025-01-01') or state(key).state.startswith('2025-01-02')
             activity = state('cloud_activity')
             assert activity.state == '1' and 'private-record' not in str(activity.as_dict())
-            assert 'rows' in activity.state_info['unrecorded_attributes']
-            s.state['cloud_activity'] *= 25
-            coordinator.async_update_listeners()
-            assert state('cloud_activity').state == '20'
-            assert len(state('cloud_activity').attributes['rows']) == 20
-            s.state['cloud_activity'] = []
-            coordinator.async_update_listeners()
+            assert 'rows' not in activity.attributes
+            await s.clock.advance(60)
             assert state('cloud_activity').state == '0'
+    asyncio.run(run())
+
+
+def test_private_history_never_enters_core_events(tmp_path, caplog):
+    from test_cloud_options import options, confirm, prepare, PROJECT
+
+    async def run():
+        caplog.set_level(logging.DEBUG, 'homeassistant.core')
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            events = []
+            remove = s.hass.bus.async_listen('state_changed', lambda e: events.append(str(e)))
+            async def history(device, start, end, cursor):
+                return dict(device_id=device, has_more=False, logs=[
+                    dict(code='unlock_card' if i == 0 else 'alarm_lock',
+                         event_time=start + 61234 + i, value='private-record') for i in range(23)])
+            s.api.history = history
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            await s.hass.async_block_till_done()
+            remove()
+            assert events and 'state_changed' in caplog.text
+            state = s.entry.runtime_data.coordinators[MAC].state
+            assert state['cloud_activity'] == 20 and 'unlock_card' not in str(state)
+            activity = er.async_get(s.hass).async_get_entity_id('sensor', hub.DOMAIN, f'{MAC}_cloud_activity')
+            assert s.hass.states.get(activity).state == '20'
+            flow = s.ce.options
+            fid = (await flow.async_init(s.entry.entry_id))['flow_id']
+            form = await flow.async_configure(fid, {'mac': MAC})
+            assert 'unlock_card' not in str(form)
+            view = await flow.async_configure(fid, {'enabled': True, 'show_reports': True})
+            assert view['step_id'] == 'reports'
+            text = view['description_placeholders']
+            assert text['reports'].count('alarm_lock') == 20 and 'unlock_card' not in text['reports']
+            assert 'unlock_card' in text['latest'] and '00:01:01.234' in text['latest']
+            assert '00:01:01.256' in text['alert'] and 'private-' not in str(view)
+            assert 'unlock_card' not in str(flow.async_progress())
+            await flow.async_configure(fid, {})
+            registry = er.async_get(s.hass)
+            identifiers = [(r.unique_id, r.entity_id, r.translation_key) for r in
+                           er.async_entries_for_config_entry(registry, s.entry.entry_id)]
+            for private in ('unlock_card', 'alarm_lock', '00:01:01.234', '00:01:01.256',
+                            'cloud_method', 'cloud_alarm_time', 'private-record', 'private-client',
+                            'private-secret', 'private-user', 'sample-key-12345'):
+                assert private not in str(events) + caplog.text + str(identifiers)
+            assert not s.reload.called
     asyncio.run(run())

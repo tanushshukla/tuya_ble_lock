@@ -2,11 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
+
+
+def register_cloud_entities(entry, entities, factory):
+    """Keep each platform's live cloud entities in sync without reloading BLE."""
+    data = entry.runtime_data
+    platform = entity_platform.async_get_current_platform()
+    active = {mac: factory(data.coordinators[mac], entry) for mac in data.cloud_monitors}
+    for group in active.values():
+        entities.extend(group)
+    lock = asyncio.Lock()
+
+    async def reconcile(mac):
+        # Re-read desired membership after queued removes/adds, including rapid toggles.
+        async with lock:
+            if mac in data.cloud_monitors:
+                if mac not in active:
+                    group = factory(data.coordinators[mac], entry)
+                    await platform.async_add_entities(group)
+                    active[mac] = group
+            else:
+                for entity in active.pop(mac, ()):
+                    if platform.entities.get(entity.entity_id) is entity:
+                        await entity.async_remove(force_remove=True)
+
+    data.cloud_platforms.append(reconcile)
 
 
 class TuyaBLELockEntity(CoordinatorEntity):

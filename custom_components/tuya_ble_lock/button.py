@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.const import EntityCategory
 
-from .entity import TuyaBLELockEntity
+from .entity import TuyaBLELockEntity, register_cloud_entities
 from .models import TuyaBLELockData
 
 
@@ -14,8 +14,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = []
     for mac, coordinator in data.coordinators.items():
         entities.append(TuyaBLERefreshButton(coordinator, entry))
-        if mac in getattr(data, 'cloud_monitors', {}):
-            entities.append(CloudRefresh(coordinator, entry))
+    if hasattr(data, 'cloud_platforms'):
+        register_cloud_entities(entry, entities, lambda c, e: [CloudRefresh(c, e)])
     if entities:
         async_add_entities(entities)
 
@@ -43,4 +43,5 @@ class CloudRefresh(TuyaBLELockEntity, ButtonEntity):
         return f'{self._mac}_cloud_refresh'
 
     async def async_press(self) -> None:
-        await self._entry.runtime_data.cloud_monitors[self._mac].async_refresh()
+        if monitor := self._entry.runtime_data.cloud_monitors.get(self._mac):
+            await monitor.async_refresh()

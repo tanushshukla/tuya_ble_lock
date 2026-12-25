@@ -6,6 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import pytest
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.tuya_ble_lock import cloud_monitor as cm
@@ -31,17 +32,18 @@ async def options(path):
                    state='loaded') for k in ('other', 'account')]
     clock = Clock()
     api = Transport(clock, details)
-    async with installation(path, extra=records, valid=records) as (hass, entry, _, _):
+    async with installation(path, extra=records, valid=records) as (hass, entry, _, writes):
         ce = hass.config_entries
         entries = ce.async_entries
-        with (patch.object(cm, 'CloudAPI', return_value=api),
+        with (patch.object(cm, 'CloudAPI', return_value=api) as client,
+              patch.object(cm, 'utcnow', lambda: clock.now),
               patch.object(cm, 'async_get_clientsession', return_value=object()),
               patch.object(cm, 'call_later', clock.later),
               patch.object(ce, 'async_entries', lambda domain=None, **kw:
                            accounts if domain == 'tuya' else entries(domain, **kw)),
               patch.object(ce, 'async_reload', wraps=ce.async_reload) as reload):
             yield NS(ce=ce, hass=hass, entry=entry, accounts=accounts, api=api,
-                     records=records, reload=reload)
+                     records=records, reload=reload, clock=clock, client=client, writes=writes)
 
 
 async def prepare(s, mac=MAC, minutes=15, project=None):
@@ -78,7 +80,7 @@ def test_options(tmp_path, caplog):
                 result = await prepare(s, mac, project=None if i else PROJECT)
                 assert result['description_placeholders']['requests'] == str(8928 * (i+1))
                 assert (await confirm(s, result))['type'] == 'create_entry'
-                assert s.reload.await_count == i+1
+                s.reload.assert_not_called()
                 assert len(s.entry.runtime_data.cloud_monitors) == i+1
                 assert s.entry.options == {}
                 if not i:
@@ -98,8 +100,8 @@ def test_options(tmp_path, caplog):
                 before.pop(mac)
                 assert s.entry.data.get('cloud_monitor', {}).get('bindings', {}) == before
             assert s.entry.data == {'monitor_hub': True}
-            assert s.reload.await_count == 11 and len(s.api.calls) == 6
-            assert all(c.args[0] == s.entry.entry_id for c in s.reload.await_args_list)
+            s.reload.assert_not_called()
+            assert len(s.api.calls) == 6 and s.client.call_count == 1
             assert 'private-' not in caplog.text
     asyncio.run(run())
 
@@ -114,7 +116,7 @@ def test_replace_and_cooldown(tmp_path, caplog):
             for error in (RuntimeError('private-body'), cm.CloudError('permission')):
                 s.api.errors[key] = error
                 assert (await confirm(s, await prepare(s, project=replacement)))['type'] == 'abort'
-                assert s.entry.data == old and s.reload.await_count == 1
+                assert s.entry.data == old and not s.reload.called
             s.api.errors.clear()
             await confirm(s, await prepare(s, project=replacement))
             assert s.entry.data['cloud_monitor']['secret'] == 'private-new'
@@ -122,7 +124,7 @@ def test_replace_and_cooldown(tmp_path, caplog):
             await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
             s.api.errors.clear()
             assert (await confirm(s, await prepare(s)))['reason'] == 'rate_limit'
-            assert len(s.api.calls) == 5 and s.reload.await_count == 2
+            assert len(s.api.calls) == 5 and not s.reload.called
             assert 'private-' not in caplog.text
     asyncio.run(run())
 
@@ -138,7 +140,7 @@ def test_stale_validation_cannot_undo_disable(tmp_path):
             await prepare(s, minutes=None)
             s.api.release.set()
             assert (await task)['type'] == 'abort'
-            assert 'cloud_monitor' not in s.entry.data and s.reload.await_count == 2
+            assert 'cloud_monitor' not in s.entry.data and not s.reload.called
     asyncio.run(run())
 
 
@@ -191,12 +193,133 @@ def test_validation_limit_applies_to_active_monitor(tmp_path):
     asyncio.run(run())
 
 
-def test_reload_failure_restores_previous_settings(tmp_path):
+def test_cancelled_replacement_preserves_runtime(tmp_path):
     async def run():
         async with options(tmp_path) as s:
             await confirm(s, await prepare(s, minutes=0, project=PROJECT))
             old = deepcopy(dict(s.entry.data))
-            s.reload.return_value = False
-            result = await confirm(s, await prepare(s, project=dict(PROJECT, secret='private-new')))
-            assert result['type'] == 'abort' and s.entry.data == old
+            monitor = s.entry.runtime_data.cloud_monitors[MAC]
+            s.api.pause = 'detail'
+            s.api.hold_cancel = True
+            s.api.entered.clear()
+            task = asyncio.create_task(confirm(s, await prepare(s, project=dict(PROJECT, secret='private-new'))))
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            task.cancel()
+            s.api.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert s.entry.data == old and s.entry.runtime_data.cloud_monitors[MAC] is monitor
+            s.reload.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('mode', ['permission', 'manual', 'backoff'])
+def test_unchanged_sibling_survives_options(tmp_path, mode):
+    async def run():
+        async with options(tmp_path) as s:
+            second = list(s.records)[1]
+            await confirm(s, await prepare(s, minutes=0 if mode == 'manual' else 15, project=PROJECT))
+            data = s.entry.runtime_data
+            first = data.cloud_monitors[MAC]
+            await first.async_refresh()
+            if mode != 'manual':
+                s.api.errors['detail', 'offline'] = cm.CloudError('permission' if mode == 'permission' else 'network')
+                await first.async_refresh()
+            state = deepcopy(data.coordinators[MAC].state)
+            assert state['cloud_activity'] and state['battery_percent'] == 82
+            timers = dict(s.clock.timers)
+            await confirm(s, await prepare(s, second, 0))
+            assert s.entry.runtime_data is data and data.cloud_monitors[MAC] is first
+            assert data.cloud_monitors[second]._api is first._api
+            await data.cloud_monitors[second].async_refresh()
+            assert data.coordinators[second].state['cloud_activity']
+            await confirm(s, await prepare(s, second, 30))
+            assert not data.coordinators[second].state['cloud_activity']
+            await prepare(s, second, None)
+            await s.hass.async_block_till_done()
+            assert data.coordinators[MAC].state == state and s.clock.timers == timers
+            assert s.clock.delays == ([60, 1800] if mode == 'backoff' else [60])
+            await s.clock.advance(61)
+            assert not data.coordinators[MAC].state['cloud_activity']
+            if mode == 'permission':
+                assert first._suspended == 'permission' and not s.clock.timers
+    asyncio.run(run())
+
+
+def test_dynamic_entities_no_ble(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            registry = er.async_get(s.hass)
+            def rows():
+                return {r.unique_id: (r.entity_id, r.id) for r in
+                        er.async_entries_for_config_entry(registry, s.entry.entry_id)
+                        if r.unique_id.startswith(MAC) and s.hass.states.get(r.entity_id)}
+            original = rows()
+            with (patch.object(hub.bluetooth, 'async_ble_device_from_address',
+                               return_value=NS(address=MAC)) as discover,
+                  patch('custom_components.tuya_ble_lock.coordinator.TuyaBLELockCoordinator.async_one_shot_status') as startup):
+                await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+                enabled = rows()
+                assert len(enabled) == len(original) + 7
+                await confirm(s, await prepare(s, minutes=5))
+                assert rows() == enabled
+                await prepare(s, MAC, None)
+                await s.hass.async_block_till_done()
+                assert rows() == original
+                await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+                assert rows() == enabled
+                discover.assert_not_called()
+                startup.assert_not_called()
+                assert not s.writes and not s.reload.called
+    asyncio.run(run())
+
+
+def test_disable_retires_blocked_poll(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            old = s.entry.runtime_data.cloud_monitors[MAC]
+            s.api.pause = 'history'
+            s.api.hold_cancel = True
+            poll = asyncio.create_task(old.async_refresh())
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            try:
+                await asyncio.wait_for(prepare(s, MAC, None), 1)
+                assert not s.entry.runtime_data.cloud_monitors
+            finally:
+                s.api.release.set()
+                await poll
+            await s.hass.async_block_till_done()
+            assert not old._retired and not s.clock.timers
+            assert not s.entry.runtime_data.coordinators[MAC].state['cloud_activity']
+    asyncio.run(run())
+
+
+def test_failed_staging_preserves_settings_and_history(tmp_path, caplog):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            data = s.entry.runtime_data
+            old = data.cloud_monitors[MAC]
+            await old.async_refresh()
+            original = deepcopy(dict(s.entry.data))
+            with patch.object(cm, 'CloudMonitor', side_effect=RuntimeError('private-failure')):
+                result = await confirm(s, await prepare(s, minutes=5))
+            assert result['type'] == 'abort' and s.entry.data == original
+            assert data.cloud_monitors[MAC] is old and data.coordinators[MAC].state['cloud_activity']
+            assert 'private-failure' not in caplog.text
+    asyncio.run(run())
+
+
+def test_options_manager_abort_during_validation(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            result = await prepare(s, project=PROJECT)
+            s.api.pause = 'detail'
+            task = asyncio.create_task(confirm(s, result))
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            s.ce.options.async_abort(result['flow_id'])
+            s.api.release.set()
+            assert (await task)['type'] == 'abort'
+            assert s.entry.data == {'monitor_hub': True} and not s.entry.runtime_data.cloud_monitors
     asyncio.run(run())

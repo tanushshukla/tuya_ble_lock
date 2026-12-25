@@ -35,8 +35,9 @@ B208APRO by address, enable cloud reports and choose the official Tuya account
 that owns the matching registration. For the first lock, enter your existing
 EU project's client ID and masked client secret in Home Assistant. Legacy
 registrations also need an explicit account selection. Confirm the combined
-estimate to validate the device and save. A successful change reloads only
-this hub. No new lock is enrolled and the original device store stays intact.
+estimate to validate the device and save. This updates only the selected
+cloud monitor without restarting the hub or initiating Bluetooth connections.
+No new lock is enrolled and the original device store stays intact.
 
 Repeat for each additional lock. One EU project serves all selections. Leave
 both credential fields blank to reuse it. To replace credentials, keep only
@@ -74,11 +75,21 @@ query shows zero. Neither proves there were no alarms. Unlock method and
 alarm reports do not establish successful entry, handle engagement, physical
 position or current state. No access events are replayed.
 
-The `rows` attribute contains only type and timestamp. It is visible to
-readers of entity state and excluded from Recorder. History is held in memory,
-expires during outages and starts empty after reload. Recorder can retain
-ordinary sensor states, including counts, method and timestamps. Consider
-excluding these entities if that history is sensitive.
+To see individual reports, open **Configure**, select the lock, check
+**View private reports only** and submit. This reads the current in-memory
+history without contacting the cloud or saving settings. The snapshot shows
+only report types and UTC times. It includes the latest unlock method report
+and alarm report time even when they fall outside the 20 displayed rows.
+Close the view when finished. Reopen it for an updated snapshot.
+
+Home Assistant Core debug logs can include state changes and attributes even
+when Recorder ignores them. Individual access reports therefore stay out of
+HA entity states and attributes. They are unavailable to dashboard cards and
+automations through state. Counts and ordinary diagnostics can still appear
+in logs and Recorder. Limit access to configuration and protect backups.
+History expires during outages and starts empty after a hub reload or restart.
+Editing or removing one binding clears its history and cloud observations;
+other locks retain their reports, retry schedules and permission suspensions.
 
 For `permission` or `plan`, check project linking, EU API permissions and IoT
 Core service status. Automatic reads pause until explicit retry or
@@ -144,7 +155,7 @@ both that version and its matching backup. Removing code alone can leave
 registry rows and project data behind.
 
 In a disposable Core installation, `0.3.0b1` (`88f410a`) had 11 active
-entities. This candidate retained all 11 by default and exposed 21 with
+entities. This candidate retained all 11 by default and exposed 18 with
 one manually selected cloud binding, including after restart. Restoring
 the beta and matching backup returned to 11. Original entity IDs, registry
 IDs, device and entry associations were unchanged. Tests used synthetic

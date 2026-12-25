@@ -7,6 +7,7 @@ reloaded to pick them up.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 from copy import deepcopy
@@ -309,12 +310,21 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class CloudOptionsFlow(config_entries.OptionsFlow):
     """Edit one registered lock. Keep project credentials out of options."""
 
+    _removed = False
+
+    @callback
+    def async_remove(self):
+        # HA can dismiss a flow while its detail request is still in flight.
+        self._removed = True
+        super().async_remove()
+
     async def async_step_init(self, user_input=None):
         if user_input is None:
             self._runtime = getattr(self.config_entry, 'runtime_data', None)
             if not self._runtime:
                 return self.async_abort(reason='unloaded')
             self._original = deepcopy(self.config_entry.data.get('cloud_monitor'))
+            self._monitors = self._runtime.cloud_monitors.copy()
             self._bindings = dict((self._original or {}).get('bindings', {}))
             locks = {mac: f'{c.device_name} ({mac})' for mac, c in self._runtime.coordinators.items()
                      if self._runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
@@ -329,22 +339,39 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         return await self.async_step_settings()
 
     def _current(self):
+        if self._removed:
+            return False
         entry = self.config_entry
         return (entry.state == config_entries.ConfigEntryState.LOADED
                 and getattr(entry, 'runtime_data', None) is self._runtime
+                and self._runtime.cloud_monitors == self._monitors
                 and entry.data.get('cloud_monitor') == self._original)
 
     async def async_step_settings(self, user_input=None):
         if user_input is None:
-            return self.async_show_form(step_id='settings', data_schema=vol.Schema({
-                vol.Required('enabled', default=self._mac in self._bindings): bool,
-            }))
+            fields = {vol.Required('enabled', default=self._mac in self._bindings): bool}
+            if self._mac in self._monitors:
+                fields[vol.Optional('show_reports', default=False)] = bool
+            return self.async_show_form(step_id='settings', data_schema=vol.Schema(fields))
+        if user_input.get('show_reports'):
+            return await self.async_step_reports()
         if user_input['enabled']:
             return await self.async_step_bind()
         if self._mac not in self._bindings:
             return self.async_abort(reason='already_off')
         del self._bindings[self._mac]
-        return await self._save(dict(self._original, bindings=self._bindings) if self._bindings else None)
+        return self._save(dict(self._original, bindings=self._bindings) if self._bindings else None)
+
+    async def async_step_reports(self, user_input=None):
+        if user_input is not None:
+            return self.async_abort(reason='closed')
+        if not self._current():
+            return self.async_abort(reason='changed')
+        reports = self._monitors[self._mac].private_reports()
+        if reports is None:
+            return self.async_abort(reason='identity')
+        return self.async_show_form(step_id='reports', data_schema=vol.Schema({}),
+                                    description_placeholders=reports)
 
     def _accounts(self):
         return self.hass.config_entries.async_entries('tuya')
@@ -387,7 +414,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         if not self._current():
             return self.async_abort(reason='changed')
         try:
-            binding = await self._validate()
+            binding, api = await self._validate()
         except cloud.CloudError as exc:
             reason = exc.kind if exc.kind in ('credentials', 'permission', 'plan', 'rate_limit') else 'network'
             return self.async_abort(reason=reason)
@@ -395,13 +422,20 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             return self.async_abort(reason='identity')
         except Exception:
             return self.async_abort(reason='network')
+        if not self._current():
+            return self.async_abort(reason='changed')
         self._bindings[self._mac] = dict(entry_id=binding.entry_id, device_id=binding.device_id,
                                          uid=binding.uid, minutes=self._minutes)
-        return await self._save(dict(client_id=self._client, secret=self._secret, bindings=self._bindings))
+        config = dict(client_id=self._client, secret=self._secret, bindings=self._bindings)
+        try:
+            candidate = cloud.CloudMonitor(self.hass, self.config_entry, self._runtime.coordinators[self._mac],
+                                           api, binding, self._minutes, config)
+        except Exception:
+            return self.async_abort(reason='changed')
+        return self._save(config, candidate)
 
     async def _validate(self):
-        api = cloud.CloudAPI(cloud.async_get_clientsession(self.hass, verify_ssl=True),
-                             self._client, self._secret)
+        api = cloud.project_client(self.hass, self.config_entry, self._client, self._secret)
         project = cloud.project_gate(self.hass, self._client)
         async with project.gate:
             project.check()
@@ -414,27 +448,14 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             except cloud.CloudError as exc:
                 project.limit(exc)
                 raise
-            return verify_binding(self._accounts(), store.devices, self._mac, self._account, detail, None)
+            binding = verify_binding(self._accounts(), store.devices, self._mac, self._account, detail, None)
+            return binding, api
 
-    async def _save(self, config):
+    def _save(self, config, candidate=None):
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
         if not self._current():
             return self.async_abort(reason='changed')
         entry = self.config_entry
-        data = dict(entry.data)
-        if config:
-            data['cloud_monitor'] = config
-        else:
-            data.pop('cloud_monitor')
-        manager = self.hass.config_entries
-        previous = entry.data
-        manager.async_update_entry(entry, data=data)
-        try:
-            loaded = await manager.async_reload(entry.entry_id)
-        except Exception:
-            loaded = False
-        if not loaded:
-            # Don't undo a concurrent edit or reinstate a removed binding.
-            if self._mac in self._bindings and entry.data == data:
-                manager.async_update_entry(entry, data=dict(previous))
-            return self.async_abort(reason='reload_failed')
+        cloud.replace_monitor(self.hass, entry, self._mac, config, candidate)
         return self.async_create_entry(title='', data=dict(entry.options))
