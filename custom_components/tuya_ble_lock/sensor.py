@@ -9,7 +9,10 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .entity import TuyaBLELockEntity
 from .models import TuyaBLELockData
+from .observations import REPORT_TIMES
 
+_CLOUD_KEYS = ('cloud_status', 'cloud_coverage', 'cloud_last_sync', 'cloud_method',
+               'cloud_method_time', 'cloud_alarm_time', *REPORT_TIMES.values())
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -24,6 +27,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(MotorReport(coordinator, entry))
             for key in getattr(coordinator, 'diagnostic_keys', ()):
                 entities.append(MonitorDiagnostic(coordinator, entry, key))
+            if mac in getattr(data, 'cloud_monitors', {}):
+                entities.extend(MonitorDiagnostic(coordinator, entry, key) for key in _CLOUD_KEYS)
+                entities.append(CloudActivity(coordinator, entry, 'cloud_activity'))
     if entities:
         async_add_entities(entities)
 
@@ -95,9 +101,24 @@ class MonitorDiagnostic(TuyaBLELockEntity, SensorEntity):
         super().__init__(coordinator, entry)
         self._attr_unique_id = f'{self._mac}_{key}'
         self._attr_translation_key = key
-        if key == 'last_contact':
+        if key in ('last_contact', 'cloud_last_sync') or key.endswith('_time'):
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
 
     @property
     def native_value(self):
         return self.coordinator.state[self._attr_translation_key]
+
+
+class CloudActivity(MonitorDiagnostic):
+    _unrecorded_attributes = frozenset({'rows'})
+
+    @property
+    def native_value(self):
+        state = self.coordinator.state
+        if not state['cloud_activity'] and state['cloud_coverage'] == 'unavailable':
+            return None
+        return min(20, len(state['cloud_activity']))
+
+    @property
+    def extra_state_attributes(self):
+        return {'rows': self.coordinator.state['cloud_activity'][:20]}

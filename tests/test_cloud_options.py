@@ -1,0 +1,202 @@
+"""Exercise the installed OptionsFlowManager with synthetic registrations."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+from homeassistant.helpers import entity_registry as er
+
+from custom_components.tuya_ble_lock import cloud_monitor as cm
+from test_cloud_monitor import Clock, Transport
+from test_upgrade import MAC, BETA, hub, installation
+
+PROJECT = dict(client_id='private-client', secret='private-secret')
+
+
+@asynccontextmanager
+async def options(path):
+    records, details = {}, {}
+    for i in range(5):
+        mac = f'02:00:00:00:00:{6+i:02X}'
+        device = f'offline{i}' if i else 'offline'
+        records[mac] = dict(BETA, uuid=f'synthetic-uuid{6+i:02}',
+                            virtual_id=device.encode().ljust(22, b'\0').hex())
+        details[device] = dict(id=device, category='jtmspro', uid='private-user',
+                               uuid=records[mac]['uuid'], product_id='0w6ulw3t',
+                               local_key='sample-key-12345')
+    manager = NS(device_map={k: NS(**v) for k, v in details.items()})
+    accounts = [NS(entry_id=k, title=k, domain='tuya', runtime_data=NS(manager=manager),
+                   state='loaded') for k in ('other', 'account')]
+    clock = Clock()
+    api = Transport(clock, details)
+    async with installation(path, extra=records, valid=records) as (hass, entry, _, _):
+        ce = hass.config_entries
+        entries = ce.async_entries
+        with (patch.object(cm, 'CloudAPI', return_value=api),
+              patch.object(cm, 'async_get_clientsession', return_value=object()),
+              patch.object(cm, 'call_later', clock.later),
+              patch.object(ce, 'async_entries', lambda domain=None, **kw:
+                           accounts if domain == 'tuya' else entries(domain, **kw)),
+              patch.object(ce, 'async_reload', wraps=ce.async_reload) as reload):
+            yield NS(ce=ce, hass=hass, entry=entry, accounts=accounts, api=api,
+                     records=records, reload=reload)
+
+
+async def prepare(s, mac=MAC, minutes=15, project=None):
+    flow = s.ce.options
+    result = await flow.async_init(s.entry.entry_id)
+    fid = result['flow_id']
+    result = await flow.async_configure(fid, {'mac': mac})
+    assert result['data_schema']({})['enabled'] == (mac in s.entry.runtime_data.cloud_monitors)
+    result = await flow.async_configure(fid, {'enabled': minutes is not None})
+    if minutes is None:
+        return result
+    schema = result['data_schema']
+    assert set(schema.schema['minutes'].container) == {0, 5, 15, 30, 60}
+    if 'cloud_monitor' not in s.entry.data:
+        assert schema.schema['secret'].config['type'] == 'password'
+        assert schema(dict(PROJECT, entry_id='account'))['minutes'] == 15
+    assert 'private-' not in str(result)
+    return await flow.async_configure(fid, dict(project or {}, entry_id='account', minutes=minutes))
+
+
+async def confirm(s, result):
+    assert result['step_id'] == 'confirm'
+    out = await s.ce.options.async_configure(result['flow_id'], {})
+    await s.hass.async_block_till_done()
+    assert 'private-' not in str(out)
+    return out
+
+
+def test_options(tmp_path, caplog):
+    async def run():
+        async with options(tmp_path) as s:
+            assert not s.entry.runtime_data.cloud_monitors
+            for i, mac in enumerate(s.records):
+                result = await prepare(s, mac, project=None if i else PROJECT)
+                assert result['description_placeholders']['requests'] == str(8928 * (i+1))
+                assert (await confirm(s, result))['type'] == 'create_entry'
+                assert s.reload.await_count == i+1
+                assert len(s.entry.runtime_data.cloud_monitors) == i+1
+                assert s.entry.options == {}
+                if not i:
+                    registry = er.async_get(s.hass)
+                    assert not registry.async_get_entity_id('sensor', hub.DOMAIN,
+                        f'{list(s.records)[1]}_cloud_status')
+            before = deepcopy(s.entry.data['cloud_monitor']['bindings'])
+            result = await prepare(s, minutes=5)
+            assert result['description_placeholders']['requests'] == str(8928 * 7)
+            await confirm(s, result)
+            before[MAC]['minutes'] = 5
+            assert s.entry.data['cloud_monitor']['bindings'] == before
+            assert before[MAC]['entry_id'] == 'account'
+            s.accounts.clear()
+            for mac in s.records:
+                assert (await prepare(s, mac, None))['type'] == 'create_entry'
+                before.pop(mac)
+                assert s.entry.data.get('cloud_monitor', {}).get('bindings', {}) == before
+            assert s.entry.data == {'monitor_hub': True}
+            assert s.reload.await_count == 11 and len(s.api.calls) == 6
+            assert all(c.args[0] == s.entry.entry_id for c in s.reload.await_args_list)
+            assert 'private-' not in caplog.text
+    asyncio.run(run())
+
+
+def test_replace_and_cooldown(tmp_path, caplog):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            old = deepcopy(dict(s.entry.data))
+            replacement = dict(PROJECT, secret='private-new')
+            key = ('detail', 'offline')
+            for error in (RuntimeError('private-body'), cm.CloudError('permission')):
+                s.api.errors[key] = error
+                assert (await confirm(s, await prepare(s, project=replacement)))['type'] == 'abort'
+                assert s.entry.data == old and s.reload.await_count == 1
+            s.api.errors.clear()
+            await confirm(s, await prepare(s, project=replacement))
+            assert s.entry.data['cloud_monitor']['secret'] == 'private-new'
+            s.api.errors[key] = cm.CloudError('rate_limit', 600)
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            s.api.errors.clear()
+            assert (await confirm(s, await prepare(s)))['reason'] == 'rate_limit'
+            assert len(s.api.calls) == 5 and s.reload.await_count == 2
+            assert 'private-' not in caplog.text
+    asyncio.run(run())
+
+
+def test_stale_validation_cannot_undo_disable(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            s.api.entered.clear()
+            s.api.pause = 'detail'
+            task = asyncio.create_task(confirm(s, await prepare(s)))
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            await prepare(s, minutes=None)
+            s.api.release.set()
+            assert (await task)['type'] == 'abort'
+            assert 'cloud_monitor' not in s.entry.data and s.reload.await_count == 2
+    asyncio.run(run())
+
+
+def test_restart_without_account_then_offline_disable(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            entry_id = s.entry.entry_id
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            assert s.entry.runtime_data.coordinators[MAC].state['cloud_activity']
+        with (patch.object(cm, 'CloudAPI') as client,
+              patch.object(cm, 'async_get_clientsession', return_value=object())):
+            async with options(tmp_path) as restarted:
+                assert restarted.entry.entry_id == entry_id
+                assert set(restarted.entry.runtime_data.cloud_monitors) == {MAC}
+                assert not restarted.entry.runtime_data.coordinators[MAC].state['cloud_activity']
+                restarted.accounts.clear()
+                await prepare(restarted, minutes=None)
+                assert 'cloud_monitor' not in restarted.entry.data
+                client.return_value.detail.assert_not_called()
+    asyncio.run(run())
+
+
+def test_identity_changed_during_detail(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            result = await prepare(s, minutes=0, project=PROJECT)
+            assert result['description_placeholders']['requests'] == '0'
+            s.api.pause = 'detail'
+            task = asyncio.create_task(confirm(s, result))
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            s.accounts.pop()
+            s.api.release.set()
+            assert (await task)['reason'] == 'identity'
+            assert s.entry.data == {'monitor_hub': True}
+            s.reload.assert_not_called()
+    asyncio.run(run())
+
+
+def test_validation_limit_applies_to_active_monitor(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            s.api.errors['detail', 'offline'] = cm.CloudError('rate_limit', 600)
+            assert (await confirm(s, await prepare(s)))['reason'] == 'rate_limit'
+            s.api.errors.clear()
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            assert len(s.api.calls) == 2
+            assert s.entry.runtime_data.coordinators[MAC].state['cloud_status'] == 'rate_limit'
+    asyncio.run(run())
+
+
+def test_reload_failure_restores_previous_settings(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            old = deepcopy(dict(s.entry.data))
+            s.reload.return_value = False
+            result = await confirm(s, await prepare(s, project=dict(PROJECT, secret='private-new')))
+            assert result['type'] == 'abort' and s.entry.data == old
+    asyncio.run(run())

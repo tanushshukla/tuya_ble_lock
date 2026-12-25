@@ -14,6 +14,8 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = []
     for mac, coordinator in data.coordinators.items():
         entities.append(TuyaBLERefreshButton(coordinator, entry))
+        if mac in getattr(data, 'cloud_monitors', {}):
+            entities.append(CloudRefresh(coordinator, entry))
     if entities:
         async_add_entities(entities)
 
@@ -29,3 +31,16 @@ class TuyaBLERefreshButton(TuyaBLELockEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_request_refresh()
+
+
+class CloudRefresh(TuyaBLELockEntity, ButtonEntity):
+    _attr_translation_key = 'cloud_refresh'
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = 'mdi:cloud-refresh'
+
+    @property
+    def unique_id(self):
+        return f'{self._mac}_cloud_refresh'
+
+    async def async_press(self) -> None:
+        await self._entry.runtime_data.cloud_monitors[self._mac].async_refresh()

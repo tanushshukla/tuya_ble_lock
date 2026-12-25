@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from copy import deepcopy
 
 import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.components import bluetooth
+from homeassistant.core import callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
+from . import cloud_monitor as cloud
+from .cloud_identity import resolve_device_id, verify_binding
 from .const import (
     DOMAIN,
     CONF_TUYA_EMAIL,
@@ -47,6 +52,11 @@ STEP_CLOUD_SCHEMA = vol.Schema({
 
 class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 2
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return CloudOptionsFlow()
 
     def __init__(self):
         self._mac = None
@@ -294,3 +304,137 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(self, user_input=None):
         return await self.async_step_cloud_login()
+
+
+class CloudOptionsFlow(config_entries.OptionsFlow):
+    """Edit one registered lock. Keep project credentials out of options."""
+
+    async def async_step_init(self, user_input=None):
+        if user_input is None:
+            self._runtime = getattr(self.config_entry, 'runtime_data', None)
+            if not self._runtime:
+                return self.async_abort(reason='unloaded')
+            self._original = deepcopy(self.config_entry.data.get('cloud_monitor'))
+            self._bindings = dict((self._original or {}).get('bindings', {}))
+            locks = {mac: f'{c.device_name} ({mac})' for mac, c in self._runtime.coordinators.items()
+                     if self._runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
+            for mac in self._bindings:  # Allow offline removal of a stale binding.
+                locks.setdefault(mac, mac)
+            if not locks:
+                return self.async_abort(reason='no_locks')
+            return self.async_show_form(step_id='init', data_schema=vol.Schema({
+                vol.Required('mac'): vol.In(locks),
+            }))
+        self._mac = user_input['mac']
+        return await self.async_step_settings()
+
+    def _current(self):
+        entry = self.config_entry
+        return (entry.state == config_entries.ConfigEntryState.LOADED
+                and getattr(entry, 'runtime_data', None) is self._runtime
+                and entry.data.get('cloud_monitor') == self._original)
+
+    async def async_step_settings(self, user_input=None):
+        if user_input is None:
+            return self.async_show_form(step_id='settings', data_schema=vol.Schema({
+                vol.Required('enabled', default=self._mac in self._bindings): bool,
+            }))
+        if user_input['enabled']:
+            return await self.async_step_bind()
+        if self._mac not in self._bindings:
+            return self.async_abort(reason='already_off')
+        del self._bindings[self._mac]
+        return await self._save(dict(self._original, bindings=self._bindings) if self._bindings else None)
+
+    def _accounts(self):
+        return self.hass.config_entries.async_entries('tuya')
+
+    async def async_step_bind(self, user_input=None):
+        if user_input is None:
+            accounts = {e.entry_id: f'{e.title} ({e.entry_id[-6:]})' for e in self._accounts()}
+            if not accounts:
+                return self.async_abort(reason='identity')
+            minutes = self._bindings.get(self._mac, {}).get('minutes', 15)
+            fields = {
+                vol.Required('entry_id'): vol.In(accounts),
+                vol.Required('minutes', default=minutes): vol.In([0, 5, 15, 30, 60]),
+            }
+            # Never rotate a shared project while editing just one sibling.
+            if not self._bindings.keys() - {self._mac}:
+                key = vol.Optional if self._original else vol.Required
+                fields[key('client_id')] = str
+                fields[key('secret')] = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+            return self.async_show_form(step_id='bind', data_schema=vol.Schema(fields))
+
+        self._account = user_input['entry_id']
+        self._minutes = int(user_input['minutes'])
+        if user_input.get('client_id') or user_input.get('secret') or not self._original:
+            self._client = user_input.get('client_id', '').strip()
+            self._secret = user_input.get('secret', '')
+            if not self._client or not self._secret.strip():
+                return self.async_abort(reason='credentials')
+        else:
+            self._client, self._secret = self._original['client_id'], self._original['secret']
+        intervals = [row.get('minutes', 15) for mac, row in self._bindings.items() if mac != self._mac]
+        intervals.append(self._minutes)
+        self._requests = sum(3 * 31 * 1440 // m for m in intervals if m)
+        return await self.async_step_confirm()
+
+    async def async_step_confirm(self, user_input=None):
+        if user_input is None:
+            return self.async_show_form(step_id='confirm', data_schema=vol.Schema({}),
+                description_placeholders={'requests': str(self._requests)})
+        if not self._current():
+            return self.async_abort(reason='changed')
+        try:
+            binding = await self._validate()
+        except cloud.CloudError as exc:
+            reason = exc.kind if exc.kind in ('credentials', 'permission', 'plan', 'rate_limit') else 'network'
+            return self.async_abort(reason=reason)
+        except (LookupError, ValueError, PermissionError):
+            return self.async_abort(reason='identity')
+        except Exception:
+            return self.async_abort(reason='network')
+        self._bindings[self._mac] = dict(entry_id=binding.entry_id, device_id=binding.device_id,
+                                         uid=binding.uid, minutes=self._minutes)
+        return await self._save(dict(client_id=self._client, secret=self._secret, bindings=self._bindings))
+
+    async def _validate(self):
+        api = cloud.CloudAPI(cloud.async_get_clientsession(self.hass, verify_ssl=True),
+                             self._client, self._secret)
+        project = cloud.project_gate(self.hass, self._client)
+        async with project.gate:
+            project.check()
+            if not self._current():
+                raise ValueError
+            store = self._runtime.device_store
+            device = resolve_device_id(self._accounts(), store.devices, self._mac, self._account)
+            try:
+                detail = await api.detail(device)
+            except cloud.CloudError as exc:
+                project.limit(exc)
+                raise
+            return verify_binding(self._accounts(), store.devices, self._mac, self._account, detail, None)
+
+    async def _save(self, config):
+        if not self._current():
+            return self.async_abort(reason='changed')
+        entry = self.config_entry
+        data = dict(entry.data)
+        if config:
+            data['cloud_monitor'] = config
+        else:
+            data.pop('cloud_monitor')
+        manager = self.hass.config_entries
+        previous = entry.data
+        manager.async_update_entry(entry, data=data)
+        try:
+            loaded = await manager.async_reload(entry.entry_id)
+        except Exception:
+            loaded = False
+        if not loaded:
+            # Don't undo a concurrent edit or reinstate a removed binding.
+            if self._mac in self._bindings and entry.data == data:
+                manager.async_update_entry(entry, data=dict(previous))
+            return self.async_abort(reason='reload_failed')
+        return self.async_create_entry(title='', data=dict(entry.options))

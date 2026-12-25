@@ -29,14 +29,15 @@ def original_ids(hass):
 
 
 @asynccontextmanager
-async def installation(path, record=BETA, extra=None):
+async def installation(path, record=BETA, extra=None, valid=(MAC,)):
     # Frozen 5c9fdd6 storage contract, independent of candidate DeviceStore.
     records = {**(extra or {}), MAC: record}
     store = path / '.storage' / 'tuya_ble_lock_devices'
     store.parent.mkdir(exist_ok=True)
     fixture = {'version': 1, 'minor_version': 1, 'key': 'tuya_ble_lock_devices',
                'data': {'devices': records}}
-    store.write_text(json.dumps(fixture))
+    if not store.exists():
+        store.write_text(json.dumps(fixture))
     hass = HomeAssistant(str(path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
@@ -65,8 +66,11 @@ async def installation(path, record=BETA, extra=None):
           patch.object(TuyaBLELockSession, '_send_encrypted', capture),
           patch.object(TuyaBLELockSession, 'async_control', capture),
           patch.object(hub.SharingAdapter, 'async_control', capture)):
-        with patch.object(config_entries.ConfigEntries, 'async_setup', AsyncMock()):
-            await hass.config_entries.async_add(entry)
+        if existing := hass.config_entries.async_entries(hub.DOMAIN):
+            entry, = existing
+        else:
+            with patch.object(config_entries.ConfigEntries, 'async_setup', AsyncMock()):
+                await hass.config_entries.async_add(entry)
         devices = dr.async_get(hass)
         parent = devices.async_get_or_create(config_entry_id=entry.entry_id,
                                             identifiers={(hub.DOMAIN, entry.entry_id)})
@@ -99,8 +103,8 @@ async def installation(path, record=BETA, extra=None):
         try:
             assert entry.state == config_entries.ConfigEntryState.LOADED
             assert not hass.config_entries.async_entries('tuya')
-            assert set(entry.runtime_data.coordinators) == {MAC}
-            assert len(callbacks) == 1
+            assert set(entry.runtime_data.coordinators) == set(valid)
+            assert len(callbacks) == len(valid)
             await check_beta()
             yield hass, entry, callbacks, writes
             await check_beta()
@@ -132,12 +136,35 @@ def test_beta_upgrade_preserves_entities(tmp_path):
         async with installation(tmp_path) as (hass, entry, _, writes):
             before_ids = original_ids(hass)
             assert all(before_ids.values())
+            assert not entry.runtime_data.cloud_monitors
             assert await hass.config_entries.async_reload(entry.entry_id)
             after_ids = original_ids(hass)
             assert before_ids == after_ids
             for entity_id in after_ids.values():
                 assert hass.states.get(entity_id) is not None
             assert writes == []
+    asyncio.run(run())
+
+
+def test_enabled_upgrade_reload(tmp_path):
+    from test_cloud_monitor import setup
+
+    async def run():
+        async with setup(tmp_path, (0,)) as s:
+            before = original_ids(s.hass)
+            registry = er.async_get(s.hass)
+            ids = {row.unique_id: row.id for row in
+                   er.async_entries_for_config_entry(registry, s.entry.entry_id)}
+            assert f'{MAC}_cloud_refresh' in ids
+            await s.monitors[0].async_refresh()
+            assert len(s.api.calls) == 3
+            s.api.calls.clear()
+            assert await s.hass.config_entries.async_reload(s.entry.entry_id)
+            assert original_ids(s.hass) == before
+            assert s.entry.runtime_data.coordinators[MAC].state['cloud_activity'] == []
+            rows = er.async_entries_for_config_entry(registry, s.entry.entry_id)
+            assert len(rows) == len(ids) and ids == {r.unique_id: r.id for r in rows}
+            assert not s.api.calls
     asyncio.run(run())
 
 

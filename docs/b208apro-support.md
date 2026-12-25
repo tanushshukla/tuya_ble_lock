@@ -1,6 +1,6 @@
 # ICCSSI B208APRO support
 
-**Experimental passive BLE monitoring only.** Product `0w6ulw3t`, category
+**Experimental monitoring only: passive BLE and optional EU cloud reports.** Product `0w6ulw3t`, category
 `jtmspro` (Residential lock pro). The beta connected and subscribed to GATT
 notifications, then disconnected before a device information reply. No verified
 session, live report, physical state or control result was observed.
@@ -26,6 +26,66 @@ keep their existing BLE setup without waiting for Tuya. Missing or changed
 bindings require owner confirmation before any future write. No account is
 chosen automatically. Reauthentication can replace account data under the same
 entry ID; a matching entry alone cannot prove continuing user permission.
+
+## Optional EU cloud monitoring
+
+Monitoring through the developer API starts **off**. In Settings → Devices &
+services, open **Configure** on the Tuya BLE Lock hub. Select one registered
+B208APRO by address, enable cloud reports and choose the official Tuya account
+that owns the matching registration. For the first lock, enter your existing
+EU project's client ID and masked client secret in Home Assistant. Legacy
+registrations also need an explicit account selection. Confirm the combined
+estimate to validate the device and save. A successful change reloads only
+this hub. No new lock is enrolled and the original device store stays intact.
+
+Repeat for each additional lock. One EU project serves all selections. Leave
+both credential fields blank to reuse it. To replace credentials, keep only
+one binding, enter both fields and confirm. Failed validation keeps the old
+settings. To disable, select a lock, clear the enable checkbox and submit;
+this works without a cloud connection. Removing the last binding removes the
+project from the hub. Old backups may still contain secrets. Protect private
+Home Assistant storage and backups. Tokens remain in memory.
+
+| Minutes | Automatic requests per lock over 31 days |
+| --- | ---: |
+| 0 (manual only) | 0 |
+| 5 | 26,784 |
+| 15 (default) | 8,928 |
+| 30 | 4,464 |
+| 60 | 2,232 |
+
+Each normal cycle reads device details, shadow properties and report history.
+The estimate sums `3 × 31 × 1440 / minutes` for each automatic lock. Five at
+the default use an estimated 44,640 requests. Check the shared quota before
+confirming, especially at five minutes. Validation, startup, token requests,
+retries, additional pages, manual refreshes and other applications can add
+usage. **Refresh cloud reports** requests only cloud reads. The original
+**Refresh status** remains separate. Manual mode waits for the cloud button
+after initial validation.
+
+Reports may be delayed until Smart Life syncs. Compare report times with the
+app. Battery and raw motor reports can come from BLE or the developer API.
+The last complete sync advances only after both shadow fields and complete
+history succeed. The activity count covers up to 20 newest displayed rows
+in the preceding 24 hours. Coverage is partial when the two-page limit (50
+records per page) truncates results or some history cannot be verified.
+Unavailable history without retained rows shows unknown; a complete empty
+query shows zero. Neither proves there were no alarms. Unlock method and
+alarm reports do not establish successful entry, handle engagement, physical
+position or current state. No access events are replayed.
+
+The `rows` attribute contains only type and timestamp. It is visible to
+readers of entity state and excluded from Recorder. History is held in memory,
+expires during outages and starts empty after reload. Recorder can retain
+ordinary sensor states, including counts, method and timestamps. Consider
+excluding these entities if that history is sensitive.
+
+For `permission` or `plan`, check project linking, EU API permissions and IoT
+Core service status. Automatic reads pause until explicit retry or
+reconfiguration. No dedicated lock history subscription is required. For
+`rate_limit`, wait for the shared cooldown and reduce polling. For `identity`,
+verify the official account and lock and reopen Configure. During outages,
+check coverage and timestamps before relying on any retained report.
 
 ## Bound BLE reconnect
 
@@ -77,6 +137,21 @@ retry and acceptance contract for this lock.
 | Tuya lock / unlock | Requires current account and device, reachable lock, remote control enabled and permission for each direction. No supported directional operation or values established through HA sharing. | No verified model-specific acceptance result, authoritative readback or freshness limit. | Both disabled, even with a populated function schema. |
 
 ## Offline upgrade and rollback
+
+Before upgrading, back up the hub configuration, registries and private
+storage together with the matching integration code. For rollback restore
+both that version and its matching backup. Removing code alone can leave
+registry rows and project data behind.
+
+In a disposable Core installation, `0.3.0b1` (`88f410a`) had 11 active
+entities. This candidate retained all 11 by default and exposed 21 with
+one manually selected cloud binding, including after restart. Restoring
+the beta and matching backup returned to 11. Original entity IDs, registry
+IDs, device and entry associations were unchanged. Tests used synthetic
+data, no live connections and observed no control dispatches. This checks
+local setup and rollback only; HACS and live operation remain unverified.
+
+### Earlier BLE upgrade exercise
 
 **Hold migration and control releases.** Version `0.3.0b1` is a diagnostic test prerelease.
 Neither BLE nor official Tuya qualifies for lock or unlock. The native lock

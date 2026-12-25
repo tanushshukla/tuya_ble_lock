@@ -36,11 +36,56 @@
       "pairing_not_implemented": "BLE pairing for unbound devices is not yet supported in auto-add mode. Please pair the lock via the Tuya app first."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "B208APRO cloud monitoring",
+        "description": "Select one registered lock. Monitoring is off by default.",
+        "data": {"mac": "Registered lock"}
+      },
+      "settings": {
+        "title": "Cloud reports",
+        "description": "Turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
+        "data": {"enabled": "Enable read-only EU cloud monitoring"}
+      },
+      "bind": {
+        "title": "Official account and EU project",
+        "description": "Choose the matching official Tuya account. Use 0 for manual refresh only. Home Assistant stores credentials locally; backups may contain secrets. Enter both EU project credentials on first setup. Leave both blank to reuse the project. Replacement is available with a single binding.",
+        "data": {"entry_id": "Official Tuya account", "minutes": "Polling interval (minutes)", "client_id": "EU client ID", "secret": "EU client secret"}
+      },
+      "confirm": {
+        "title": "Confirm shared quota use",
+        "description": "Estimated automatic requests across all locks over 31 days: {requests}. Five-minute polling can quickly exhaust a shared project quota. Allow extra for validation, tokens, retries, additional pages, manual reads and other apps. Submit to verify and save. Reports can be delayed and do not establish physical lock state."
+      }
+    },
+    "abort": {
+      "unloaded": "Load the lock hub before configuring it.",
+      "reload_failed": "The hub could not reload. Check its status and reload it before continuing. Removed bindings stay removed.",
+      "no_locks": "Register a B208APRO first.",
+      "already_off": "Monitoring is already off.",
+      "changed": "The hub changed. Reopen Configure and try again.",
+      "identity": "Check that the chosen official account is loaded and matches the registration and EU project device.",
+      "credentials": "Supply both EU project credentials.",
+      "permission": "Access denied. Check EU project permissions and account linking.",
+      "plan": "Check the EU project's IoT Core service status.",
+      "rate_limit": "Shared project rate limit reached. Retry later.",
+      "network": "Unable to validate. Check connectivity and EU project credentials."
+    }
+  },
   "entity": {
     "lock": {
       "lock": { "name": "Lock" }
     },
     "sensor": {
+      "cloud_activity": { "name": "Cloud activity reports" },
+      "cloud_status": { "name": "Developer API status" },
+      "cloud_coverage": { "name": "Cloud history coverage" },
+      "cloud_last_sync": { "name": "Last complete cloud sync" },
+      "cloud_method": { "name": "Unlock method report" },
+      "cloud_method_time": { "name": "Unlock method report time" },
+      "cloud_alarm_time": { "name": "Alarm report time" },
+      "battery_report_time": { "name": "Battery report time" },
+      "motor_report_time": { "name": "Motor report time" },
       "mechanism": { "name": "Lock mechanism" },
       "handle": { "name": "Handle engagement" },
       "door": { "name": "Door position" },
@@ -68,6 +113,7 @@
       "auto_lock_time": { "name": "Auto-lock delay" }
     },
     "button": {
+      "cloud_refresh": { "name": "Refresh cloud reports" },
       "refresh": { "name": "Refresh status" }
     }
   }

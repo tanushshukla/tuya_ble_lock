@@ -26,6 +26,21 @@ class _Project:
         self.gate = asyncio.Lock()
         self.until = 0.0
 
+    def check(self):
+        if monotonic() < self.until:
+            raise CloudError('rate_limit')
+
+    def limit(self, error, delay=0):
+        if error.kind == 'rate_limit':
+            seconds = max(delay, error.retry_after or 60)
+            self.until = max(self.until, monotonic() + min(seconds, 2**53))
+
+
+def project_gate(hass, client_id):
+    """Share the deadline across validation, hub reloads and secret rotations."""
+    projects = hass.data[DOMAIN].setdefault('cloud_projects', {})
+    return projects.setdefault(sha256(client_id.encode()).digest(), _Project())
+
 
 _SUSPEND = ('permission', 'plan')
 
@@ -74,11 +89,7 @@ class CloudMonitor:
     def __init__(self, hass, entry, coordinator, api, binding: Binding, minutes: int):
         self._hass, self._entry, self._coordinator = hass, entry, coordinator
         self._api, self._binding = api, binding
-        # Same EU project across hub reloads and secret rotations. Retain only
-        # the gate and a monotonic deadline, never the client or credentials.
-        projects = hass.data[DOMAIN].setdefault('cloud_projects', {})
-        project_id = sha256(entry.data['cloud_monitor']['client_id'].encode()).digest()
-        self._project = projects.setdefault(project_id, _Project())
+        self._project = project_gate(hass, entry.data['cloud_monitor']['client_id'])
         self._interval = self._delay = minutes * 60
         self._window = ActivityWindow()
         self._task = self._poll = self._expiry = None
@@ -224,8 +235,7 @@ class CloudMonitor:
         async with self._project.gate:
             if asyncio.current_task() is not self._task or not self._valid():
                 raise asyncio.CancelledError
-            if monotonic() < self._project.until:
-                raise CloudError('rate_limit')
+            self._project.check()
             failure = None
             try:
                 result = await method(self._binding.device_id, *args)
@@ -235,9 +245,8 @@ class CloudMonitor:
                 # Never let an unexpected transport exception reach HA's task logger.
                 failure = CloudError('network')
             # A 429 still applies to siblings even if the caller was retired.
-            if failure and failure.kind == 'rate_limit':
-                delay = max(self._delay, failure.retry_after or 60)
-                self._project.until = max(self._project.until, monotonic() + min(delay, 2**53))
+            if failure:
+                self._project.limit(failure, self._delay)
             if asyncio.current_task() is not self._task or not self._valid():
                 raise asyncio.CancelledError
             if failure:
