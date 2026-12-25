@@ -9,6 +9,7 @@ from time import monotonic, time
 from urllib.parse import quote, urlencode
 
 from aiohttp import ClientError, ClientTimeout, ContentTypeError
+from homeassistant.util.ssl import get_default_context
 from yarl import URL
 
 from .cloud_identity import valid_device_id
@@ -45,6 +46,8 @@ def _header(value) -> bool:
 
 
 class CloudAPI:
+    """Borrow HA's async_get_clientsession(hass, verify_ssl=True) without modifying it."""
+
     def __init__(self, session, client_id: str, secret: str):
         if not _header(client_id) or not _header(secret):
             raise CloudError('credentials')
@@ -64,9 +67,23 @@ class CloudAPI:
             headers['access_token'] = token
         # Preserve exactly the signed query bytes through aiohttp canonicalization.
         url = URL(_HOST + path, encoded=True)
+        attempted = False
+
+        async def once(request, handler):
+            # aiohttp re-enters the middleware chain on a disconnected GET.
+            nonlocal attempted
+            if attempted:
+                raise CloudError('network')
+            attempted = True
+            return await handler(request)
+
+        # Request middleware replaces the session chain. aiohttp has no public
+        # accessor for it, so explicitly retain HA's redirect protection here.
+        middlewares = (once, *self._session._middlewares)
         try:
             async with self._session.get(
-                url, headers=headers, ssl=True, allow_redirects=False,
+                url, headers=headers, ssl=get_default_context(), allow_redirects=False,
+                middlewares=middlewares,
                 timeout=ClientTimeout(total=10, ceil_threshold=11),
             ) as response:
                 if response.status == 429:
@@ -84,7 +101,8 @@ class CloudAPI:
             kind = 'network'
         else:
             if isinstance(body, dict) and body.get('success') is False:
-                kind = _ERRORS.get(str(body.get('code')), 'api')
+                code = body.get('code')
+                kind = _ERRORS.get(str(code), 'api') if type(code) in (int, str) else 'malformed'
                 if kind == 'token' and token == self._token:
                     self._token = ''
             elif (isinstance(body, dict) and body.get('success') is True
@@ -122,10 +140,11 @@ class CloudAPI:
     async def history(self, device_id: str, start_ms: int, end_ms: int, cursor: str | None) -> dict:
         if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms <= end_ms:
             raise CloudError('window')
-        params = dict(codes=','.join(HISTORY_CODES), start_time=start_ms, end_time=end_ms, size=50)
+        params = dict(start_time=start_ms, end_time=end_ms, size=50)
         if cursor is not None:
             if not isinstance(cursor, str) or not cursor or not cursor.isprintable():
                 raise CloudError('cursor')
             params['last_row_key'] = cursor
-        query = urlencode(sorted(params.items()), quote_via=quote)
+        # Tuya requires literal separators only for the fixed codes list.
+        query = 'codes=' + ','.join(HISTORY_CODES) + '&' + urlencode(sorted(params.items()), quote_via=quote)
         return await self._read(device_id, f'/v2.0/cloud/thing/{device_id}/report-logs?{query}')
