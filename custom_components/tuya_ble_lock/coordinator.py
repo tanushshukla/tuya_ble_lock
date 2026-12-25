@@ -18,7 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .device_profiles import parse_dp_value
 from .dispatch import Dispatcher
-from .observations import CURRENT_FIELDS, Evidence, Observation
+from .observations import CURRENT_FIELDS, REPORT_TIMES, Evidence, Observation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self.dispatcher = Dispatcher(self)
             # No verified lifetime or decoder for physical B208APRO state.
             self.evidence = Evidence(mac)
+            self.state.update(dict.fromkeys(REPORT_TIMES.values()))
             diagnostics = {
                 **dict.fromkeys(CURRENT_FIELDS),
                 'ble_transport': 'disconnected',
@@ -144,13 +145,35 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     @callback
     def _accept_observation(self, report: Observation) -> None:
         """Only for observations already verified by their transport decoder."""
-        if self._stopping or not self.evidence.accept(report):
+        if not self._monitor or self._stopping:
             return
-        if report.field in CURRENT_FIELDS:
+        changed = self.evidence.accept(report)
+        if report.field in CURRENT_FIELDS and changed:
             self._refresh_physical_state()
-        else:
-            self.state[report.field] = report.value
-            self._publish_transport(contact=True)
+        elif report.field in REPORT_TIMES and self._sync_reports():
+            if report.source == 'ble':
+                self._publish_transport(contact=True)
+            else:
+                self.async_update_listeners()
+
+    def _sync_reports(self) -> bool:
+        """A repeated BLE value can still withdraw a previous timestamp."""
+        changed = False
+        for key, timestamp in REPORT_TIMES.items():
+            reading = self.evidence.report(key)
+            pair = (reading.value, reading.observed_at) if reading else (None, None)
+            if (self.state[key], self.state[timestamp]) != pair:
+                self.state[key], self.state[timestamp] = pair
+                changed = True
+        return changed
+
+    @callback
+    def clear_cloud_reports(self) -> None:
+        """Withdraw cloud data while preserving independent local readings."""
+        if self._monitor and not self._stopping:
+            self.evidence.clear_developer()
+            if self._sync_reports():
+                self.async_update_listeners()
 
     @callback
     def _refresh_physical_state(self) -> None:

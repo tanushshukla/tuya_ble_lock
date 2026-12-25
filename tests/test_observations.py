@@ -132,6 +132,89 @@ def monitor():
     return coordinator, session, entry
 
 
+def test_developer_is_historical_only():
+    async def run():
+        c, session, _ = monitor()
+        session.authenticated = session.is_connected = True
+        c.evidence = Evidence('test', ttl)
+        c._process_dp_reports([{'id': 8, 'raw': b'\x32'}])
+        c.record_command_outcome('accepted')
+        stamp = datetime.now(UTC)
+        for field in ('door', 'handle', 'mechanism'):
+            c._accept_observation(Observation('test', 'ble', field, True, stamp, stamp))
+            assert not c.evidence.accept(Observation('test', 'developer', field, False, stamp, stamp))
+        protected = ('last_contact', 'command_outcome', 'door', 'handle', 'mechanism')
+        before = {key: c.state[key] for key in protected}
+        assert before['last_contact'] and before['command_outcome'] == 'accepted'
+        updates = []
+        c.async_add_listener(lambda: updates.append(c.state.copy()))
+        for field, time_key, value in (('battery_percent', 'battery_report_time', 80),
+                                       ('motor_report', 'motor_report_time', 1)):
+            c._accept_observation(Observation('test', 'developer', field, value, stamp, stamp))
+            assert updates[-1][field] == value
+            assert updates[-1][time_key] == stamp
+        c._accept_observation(Observation('test', 'developer', 'motor_report', 0, stamp, stamp))
+        assert updates[-1]['motor_report'] is updates[-1]['motor_report_time'] is None
+        c.clear_cloud_reports()
+        assert updates[-1]['battery_percent'] == 50
+        assert updates[-1]['battery_report_time'] is None
+        assert all(all(update[k] == v for k, v in before.items()) for update in updates)
+        await c.async_shutdown()
+    asyncio.run(run())
+
+
+def test_report_ordering():
+    for key in ('battery_percent', 'motor_report'):
+        evidence = Evidence('test')
+        local = report(0, field=key)
+        cloud = report(1, field=key, source='developer')
+        assert evidence.accept(local)
+        for observed in (None, now - ttl, now + ttl):
+            assert not evidence.accept(report(1, observed, key, source='developer'))
+        assert evidence.report(key) == local
+        assert not evidence.accept(report(0, field=key, source='developer'))
+        assert evidence.accept(cloud)
+        assert evidence.report(key) is evidence.value(key, now) is None
+        assert not evidence.accept(local)
+        assert not evidence.accept(cloud)
+        later = Observation('test', 'developer', key, 1, now + ttl, now + ttl)
+        assert evidence.accept(later)
+        assert not evidence.accept(later)
+        assert evidence.report(key) == later
+        evidence.clear_developer()
+        assert evidence.report(key) == local
+
+        undated = report(0, None, key)
+        for pair in ((undated, cloud), (cloud, undated)):
+            evidence = Evidence('test')
+            assert all(evidence.accept(item) for item in pair)
+            assert evidence.report(key) is None
+            assert not evidence.accept(cloud)
+            assert evidence.accept(later)
+            assert evidence.report(key) == later
+            evidence.clear_developer()
+            assert evidence.report(key) == undated
+
+        evidence = Evidence('test')
+        assert evidence.accept(cloud)
+        assert evidence.accept(local)
+        assert evidence.report(key) is None
+        assert not evidence.accept(report(1, field=key, source='developer'))
+        assert evidence.report(key) is None
+        evidence.clear_developer()
+        assert evidence.report(key) == local
+
+        evidence = Evidence('test')
+        assert evidence.accept(undated)
+        assert evidence.accept(report(1, now - ttl, key, source='developer'))
+        assert not evidence.accept(report(0, now, key, source='developer'))
+        assert evidence.report(key) is None
+        assert evidence.accept(later)
+        delayed = Observation('test', 'developer', key, 0, now, now + ttl * 2)
+        assert not evidence.accept(delayed)
+        assert evidence.report(key) == later
+
+
 def test_ordered_ble_batch_keeps_last_valid_sample_per_field():
     async def run():
         c, session, _ = monitor()

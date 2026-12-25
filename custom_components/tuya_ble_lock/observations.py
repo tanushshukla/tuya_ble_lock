@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 CURRENT_FIELDS = ('mechanism', 'handle', 'door')
+REPORT_TIMES = {'battery_percent': 'battery_report_time', 'motor_report': 'motor_report_time'}
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +17,28 @@ class Observation:
     received_at: datetime
 
 
+@dataclass(slots=True)
+class _Reading:
+    latest: Observation
+    conflicted: bool = False
+
+    def update(self, report: Observation) -> None:
+        previous = self.latest
+        seen = report.observed_at
+        if report.source != 'developer' and report.received_at < previous.received_at:
+            return
+        if seen is None:
+            if report.received_at <= previous.received_at:
+                return
+        elif seen <= (previous.observed_at or previous.received_at):
+            if seen == previous.observed_at and report.value != previous.value:
+                self.conflicted = True
+            return
+        else:
+            self.conflicted = False
+        self.latest = report
+
+
 class Evidence:
     """Separate last readings from time-limited physical observations."""
 
@@ -24,10 +47,13 @@ class Evidence:
         self._freshness = freshness
         self._reports: dict[str, Observation] = {}
         self._require_newer: dict[str, datetime] = {}
+        self._local: dict[str, _Reading] = {}
+        self._developer: dict[str, _Reading] = {}
+        self._conflicts: dict[str, datetime] = {}
 
     def accept(self, report: Observation) -> bool:
         """Return true when a reading changes or becomes indeterminate."""
-        if report.target != self._target or report.source not in ('ble', 'tuya'):
+        if report.target != self._target or report.source not in ('ble', 'tuya', 'developer'):
             return False
         key, value = report.field, report.value
         seen, received = report.observed_at, report.received_at
@@ -35,6 +61,13 @@ class Evidence:
             seen is not None and (seen.utcoffset() is None or seen > received)
         ):
             return False
+        if report.source == 'developer' and (key not in REPORT_TIMES or seen is None):
+            return False
+        if key in REPORT_TIMES:
+            maximum = 100 if key == 'battery_percent' else 1
+            if type(value) is not int or not 0 <= value <= maximum:
+                return False
+            return self._accept_reading(report)
         previous = self._reports.get(key)
         if previous and received < previous.received_at:
             return False
@@ -66,27 +99,60 @@ class Evidence:
                     self._require_newer[key] = seen
                     del self._reports[key]
                     return True
-        elif key in ('battery_percent', 'motor_report'):
-            maximum = 100 if key == 'battery_percent' else 1
-            if type(value) is not int or not 0 <= value <= maximum:
-                return False
-            if previous and seen is not None:
-                # An undated reading sets a receipt barrier for delayed events.
-                if seen <= (previous.observed_at or previous.received_at):
-                    return False
-            elif previous:
-                # Last reports can resume in receipt order without claiming
-                # that receipt time establishes physical state.
-                if received <= previous.received_at:
-                    return False
-                if previous.value == value:
-                    # Retain the ordering barrier without publishing a duplicate.
-                    self._reports[key] = report
-                    return False
         else:
             return False
         self._reports[key] = report
         return True
+
+    def _accept_reading(self, report: Observation) -> bool:
+        key = report.field
+        previous = self.report(key)
+        readings = self._developer if report.source == 'developer' else self._local
+        if key in readings:
+            readings[key].update(report)
+        else:
+            readings[key] = _Reading(report)
+        self._reconcile(key)
+        current = self.report(key)
+        if previous is None or current is None:
+            return previous is not current
+        return previous.value != current.value or (
+            current.observed_at is not None and current.observed_at != previous.observed_at
+        )
+
+    def _reconcile(self, key: str) -> None:
+        local, cloud = self._local.get(key), self._developer.get(key)
+        self._reports.pop(key, None)
+        if not local or not cloud:
+            reading = local or cloud
+            if reading and not reading.conflicted:
+                self._reports[key] = reading.latest
+            return
+
+        # Receipt bounds an undated observation but never dates the reading.
+        left, right = local.latest, cloud.latest
+        bound = left.observed_at or left.received_at
+        tied = left.observed_at == right.observed_at
+        unordered = left.observed_at is None and right.observed_at <= bound
+        if (tied or unordered) and (left.value != right.value or local.conflicted or cloud.conflicted):
+            self._conflicts[key] = bound
+        winner = local if left.observed_at and left.observed_at >= right.observed_at else cloud
+        if key in self._conflicts:
+            if winner.latest.observed_at <= self._conflicts[key]:
+                return
+            del self._conflicts[key]
+        if not winner.conflicted:
+            self._reports[key] = winner.latest
+
+    def report(self, key: str) -> Observation | None:
+        """Return reconciled historical evidence, without inferring physical state."""
+        return self._reports.get(key) if key in REPORT_TIMES else None
+
+    def clear_developer(self) -> None:
+        self._developer.clear()
+        self._conflicts.clear()
+        for key in REPORT_TIMES:
+            self._reconcile(key)
 
     def value(self, key: str, now: datetime) -> object | None:
         report = self._reports.get(key)
