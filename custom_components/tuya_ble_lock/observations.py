@@ -52,7 +52,7 @@ class Evidence:
         self._conflicts: dict[str, datetime] = {}
 
     def accept(self, report: Observation) -> bool:
-        """Return true when a reading changes or becomes indeterminate."""
+        """Signal BLE changes locally, even when cloud reconciliation hides them."""
         if report.target != self._target or report.source not in ('ble', 'tuya', 'developer'):
             return False
         key, value = report.field, report.value
@@ -104,16 +104,21 @@ class Evidence:
         self._reports[key] = report
         return True
 
+    def _local_report(self, key: str) -> Observation | None:
+        reading = self._local.get(key)
+        return reading.latest if reading and not reading.conflicted else None
+
     def _accept_reading(self, report: Observation) -> bool:
         key = report.field
-        previous = self.report(key)
         readings = self._developer if report.source == 'developer' else self._local
+        lookup = self._local_report if report.source == 'ble' else self.report
+        previous = lookup(key)
         if key in readings:
             readings[key].update(report)
         else:
             readings[key] = _Reading(report)
         self._reconcile(key)
-        current = self.report(key)
+        current = lookup(key)
         if previous is None or current is None:
             return previous is not current
         return previous.value != current.value or (

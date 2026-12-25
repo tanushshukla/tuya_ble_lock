@@ -3,7 +3,9 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 from custom_components.tuya_ble_lock import async_unload_entry
 from custom_components.tuya_ble_lock.coordinator import TuyaBLELockCoordinator
@@ -137,15 +139,17 @@ def test_developer_is_historical_only():
         c, session, _ = monitor()
         session.authenticated = session.is_connected = True
         c.evidence = Evidence('test', ttl)
+        clock.now.return_value = now
         c._process_dp_reports([{'id': 8, 'raw': b'\x32'}])
         c.record_command_outcome('accepted')
-        stamp = datetime.now(UTC)
+        stamp = now + ttl
+        clock.now.return_value = stamp
         for field in ('door', 'handle', 'mechanism'):
             c._accept_observation(Observation('test', 'ble', field, True, stamp, stamp))
             assert not c.evidence.accept(Observation('test', 'developer', field, False, stamp, stamp))
         protected = ('last_contact', 'command_outcome', 'door', 'handle', 'mechanism')
         before = {key: c.state[key] for key in protected}
-        assert before['last_contact'] and before['command_outcome'] == 'accepted'
+        assert before['last_contact'] == now and before['command_outcome'] == 'accepted'
         updates = []
         c.async_add_listener(lambda: updates.append(c.state.copy()))
         for field, time_key, value in (('battery_percent', 'battery_report_time', 80),
@@ -160,7 +164,40 @@ def test_developer_is_historical_only():
         assert updates[-1]['battery_report_time'] is None
         assert all(all(update[k] == v for k, v in before.items()) for update in updates)
         await c.async_shutdown()
-    asyncio.run(run())
+    with patch('custom_components.tuya_ble_lock.coordinator.datetime') as clock:
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize('samples, visible', [([80], 80), ([70, 60], None)])
+def test_ble_contact_when_cloud_masks_local_change(samples, visible):
+    async def run():
+        c, session, _ = monitor()
+        session.authenticated = session.is_connected = True
+        c._accept_observation(report(80, field='battery_percent', source='developer'))
+        assert c.state['last_contact'] is None
+        updates = []
+        c.async_add_listener(lambda: updates.append(c.state.copy()))
+        for index, value in enumerate(samples, 1):
+            stamp = now + index * ttl
+            clock.now.return_value = stamp
+            frame = [{'id': 8, 'raw': bytes([value])}]
+            c._process_dp_reports(frame)
+            assert c.state['last_contact'] == stamp
+            assert len(updates) == index
+            assert updates[-1]['last_contact'] == stamp
+            assert updates[-1]['battery_percent'] == visible
+            assert updates[-1]['battery_report_time'] == (now if visible is not None else None)
+            clock.now.return_value = stamp + timedelta(seconds=1)
+            c._process_dp_reports(frame)
+            assert c.state['last_contact'] == stamp
+            assert len(updates) == index
+        c.clear_cloud_reports()
+        assert updates[-1]['battery_percent'] == samples[-1]
+        assert updates[-1]['battery_report_time'] is None
+        assert updates[-1]['last_contact'] == stamp
+        await c.async_shutdown()
+    with patch('custom_components.tuya_ble_lock.coordinator.datetime') as clock:
+        asyncio.run(run())
 
 
 def test_report_ordering():

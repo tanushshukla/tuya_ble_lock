@@ -150,10 +150,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         changed = self.evidence.accept(report)
         if report.field in CURRENT_FIELDS and changed:
             self._refresh_physical_state()
-        elif report.field in REPORT_TIMES and self._sync_reports():
-            if report.source == 'ble':
+        elif report.field in REPORT_TIMES:
+            published_changed = self._sync_reports()
+            if report.source == 'ble' and changed:
                 self._publish_transport(contact=True)
-            else:
+            elif published_changed:
                 self.async_update_listeners()
 
     def _sync_reports(self) -> bool:
