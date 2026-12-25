@@ -157,6 +157,17 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             elif published_changed:
                 self.async_update_listeners()
 
+    @callback
+    def accept_cloud_batch(self, reports) -> bool:
+        """Reconcile before the cycle's single notification, including equal-time ties."""
+        values = {}
+        for report in reports:
+            self.evidence.accept(report)
+            values.setdefault((report.field, report.observed_at), set()).add(report.value)
+        self._sync_reports()
+        return ({field for field, _ in values} == REPORT_TIMES.keys()
+                and all(len(group) == 1 for group in values.values()))
+
     def _sync_reports(self) -> bool:
         """A repeated BLE value can still withdraw a previous timestamp."""
         changed = False

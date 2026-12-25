@@ -79,7 +79,10 @@ class CloudAPI:
 
         # Request middleware replaces the session chain. aiohttp has no public
         # accessor for it, so explicitly retain HA's redirect protection here.
-        middlewares = (once, *self._session._middlewares)
+        chain = getattr(self._session, '_middlewares', None)
+        if not isinstance(chain, (tuple, list)):
+            raise CloudError('compatibility')
+        middlewares = (once, *chain)
         try:
             async with self._session.get(
                 url, headers=headers, ssl=get_default_context(), allow_redirects=False,

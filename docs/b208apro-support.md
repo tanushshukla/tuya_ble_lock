@@ -80,7 +80,11 @@ To see individual reports, open **Configure**, select the lock, check
 history without contacting the cloud or saving settings. The snapshot shows
 only report types and UTC times. It includes the latest unlock method report
 and alarm report time even when they fall outside the 20 displayed rows.
-Close the view when finished. Reopen it for an updated snapshot.
+Close the view when finished. Reopen it for an updated snapshot. Home Assistant
+discards the server-side view after five minutes, at the first history expiry,
+or when the lock's reports are withdrawn, whichever comes first. It cannot
+erase a view already rendered in a browser. Pending project confirmations
+also expire after five minutes. Reopen Configure if a form has expired.
 
 Home Assistant Core debug logs can include state changes and attributes even
 when Recorder ignores them. Individual access reports therefore stay out of
@@ -92,8 +96,11 @@ Editing or removing one binding clears its history and cloud observations;
 other locks retain their reports, retry schedules and permission suspensions.
 
 For `permission` or `plan`, check project linking, EU API permissions and IoT
-Core service status. Automatic reads pause until explicit retry or
-reconfiguration. No dedicated lock history subscription is required. For
+Core service status. Home Assistant saves only the pause reason alongside
+the existing binding. Automatic reads stay paused across hub reloads and
+Home Assistant restarts until you press **Refresh cloud reports** or
+reconfigure that lock. No dedicated lock history subscription is required.
+For `compatibility`, check for integration and Home Assistant updates. For
 `rate_limit`, wait for the shared cooldown and reduce polling. For `identity`,
 verify the official account and lock and reopen Configure. During outages,
 check coverage and timestamps before relying on any retained report.

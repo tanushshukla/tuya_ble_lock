@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from copy import deepcopy
+from weakref import ref
 
 import voluptuous as vol
 
@@ -311,24 +311,69 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
     """Edit one registered lock. Keep project credentials out of options."""
 
     _removed = False
+    _timer = _pending = _validation = _owner = None
+
+    def _watch(self, seconds):
+        self._owner().cloud_flows[self.flow_id] = self._invalidate
+        self._timer = cloud.call_later(seconds, self._invalidate)
+
+    def _clear(self):
+        self._pending = None
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if self._owner and (runtime := self._owner()):
+            runtime.cloud_flows.pop(self.flow_id, None)
+        if self.cur_step and self.cur_step.get('step_id') == 'reports':
+            self.cur_step['description_placeholders'].clear()
+
+    def _invalidate(self, mac=None):
+        if mac is not None and mac != self._mac:
+            # Another edit invalidates pending saves across the project. An
+            # independent report view is still valid until its own deadline.
+            if self.cur_step['step_id'] == 'reports' or self._owner().cloud_revision == self._revision:
+                return
+        self._removed = True
+        self._clear()
+        if self._validation:
+            # Let the outstanding configure call return an abort to HA itself.
+            self._validation.cancel()
+        else:
+            self.hass.config_entries.options.async_abort(self.flow_id)
 
     @callback
     def async_remove(self):
         # HA can dismiss a flow while its detail request is still in flight.
         self._removed = True
+        self._clear()
+        if self._validation:
+            self._validation.cancel()
         super().async_remove()
+
+    @property
+    def _config(self):
+        return self.config_entry.data.get('cloud_monitor', {})
+
+    @property
+    def _bindings(self):
+        return self._config.get('bindings', {})
+
+    def _stamp(self):
+        # Polls may change suspension while editing. Merge from live rows on save.
+        rows = {mac: {k: v for k, v in row.items() if k != 'suspended'}
+                for mac, row in self._bindings.items()}
+        return hashlib.sha256(repr(dict(self._config, bindings=rows)).encode()).digest()
 
     async def async_step_init(self, user_input=None):
         if user_input is None:
-            self._runtime = getattr(self.config_entry, 'runtime_data', None)
-            if not self._runtime:
+            runtime = getattr(self.config_entry, 'runtime_data', None)
+            if not runtime:
                 return self.async_abort(reason='unloaded')
-            self._original = deepcopy(self.config_entry.data.get('cloud_monitor'))
-            self._revision = self._runtime.cloud_revision
-            self._monitors = self._runtime.cloud_monitors.copy()
-            self._bindings = dict((self._original or {}).get('bindings', {}))
-            locks = {mac: f'{c.device_name} ({mac})' for mac, c in self._runtime.coordinators.items()
-                     if self._runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
+            self._owner = ref(runtime)
+            self._revision = runtime.cloud_revision
+            self._original = self._stamp()
+            locks = {mac: f'{c.device_name} ({mac})' for mac, c in runtime.coordinators.items()
+                     if runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
             for mac in self._bindings:  # Allow offline removal of a stale binding.
                 locks.setdefault(mac, mac)
             if not locks:
@@ -343,16 +388,17 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         if self._removed:
             return False
         entry = self.config_entry
-        return (entry.state == config_entries.ConfigEntryState.LOADED
-                and getattr(entry, 'runtime_data', None) is self._runtime
-                and self._runtime.cloud_revision == self._revision
-                and self._runtime.cloud_monitors == self._monitors
-                and entry.data.get('cloud_monitor') == self._original)
+        runtime = self._owner()
+        return (runtime is not None and entry.state == config_entries.ConfigEntryState.LOADED
+                and getattr(entry, 'runtime_data', None) is runtime
+                and runtime.cloud_revision == self._revision and self._stamp() == self._original)
 
     async def async_step_settings(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason='changed')
         if user_input is None:
             fields = {vol.Required('enabled', default=self._mac in self._bindings): bool}
-            if self._mac in self._monitors:
+            if self._mac in self._owner().cloud_monitors:
                 fields[vol.Optional('show_reports', default=False)] = bool
             return self.async_show_form(step_id='settings', data_schema=vol.Schema(fields))
         if user_input.get('show_reports'):
@@ -361,17 +407,24 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_bind()
         if self._mac not in self._bindings:
             return self.async_abort(reason='already_off')
-        del self._bindings[self._mac]
-        return self._save(dict(self._original, bindings=self._bindings) if self._bindings else None)
+        bindings = dict(self._bindings)
+        del bindings[self._mac]
+        return self._save(dict(self._config, bindings=bindings) if bindings else None)
 
     async def async_step_reports(self, user_input=None):
         if user_input is not None:
             return self.async_abort(reason='closed')
         if not self._current():
             return self.async_abort(reason='changed')
-        reports = self._monitors[self._mac].private_reports()
+        if self._timer:
+            # Fetching the same form again must not extend its retention.
+            return self.cur_step
+        monitor = self._owner().cloud_monitors[self._mac]
+        now = cloud.utcnow()
+        reports = monitor.private_reports(now=now)
         if reports is None:
             return self.async_abort(reason='identity')
+        self._watch(monitor.report_lifetime(now))
         return self.async_show_form(step_id='reports', data_schema=vol.Schema({}),
                                     description_placeholders=reports)
 
@@ -379,6 +432,8 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         return self.hass.config_entries.async_entries('tuya')
 
     async def async_step_bind(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason='changed')
         if user_input is None:
             accounts = {e.entry_id: f'{e.title} ({e.entry_id[-6:]})' for e in self._accounts()}
             if not accounts:
@@ -390,20 +445,20 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             }
             # Never rotate a shared project while editing just one sibling.
             if not self._bindings.keys() - {self._mac}:
-                key = vol.Optional if self._original else vol.Required
+                key = vol.Optional if self._config else vol.Required
                 fields[key('client_id')] = str
                 fields[key('secret')] = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
             return self.async_show_form(step_id='bind', data_schema=vol.Schema(fields))
 
         self._account = user_input['entry_id']
         self._minutes = int(user_input['minutes'])
-        if user_input.get('client_id') or user_input.get('secret') or not self._original:
-            self._client = user_input.get('client_id', '').strip()
-            self._secret = user_input.get('secret', '')
-            if not self._client or not self._secret.strip():
+        if user_input.get('client_id') or user_input.get('secret') or not self._config:
+            client = user_input.get('client_id', '').strip()
+            secret = user_input.get('secret', '')
+            if not client or not secret.strip():
                 return self.async_abort(reason='credentials')
-        else:
-            self._client, self._secret = self._original['client_id'], self._original['secret']
+            self._pending = (client, secret)
+        self._watch(300)
         intervals = [row.get('minutes', 15) for mac, row in self._bindings.items() if mac != self._mac]
         intervals.append(self._minutes)
         self._requests = sum(3 * 31 * 1440 // m for m in intervals if m)
@@ -415,35 +470,49 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
                 description_placeholders={'requests': str(self._requests)})
         if not self._current():
             return self.async_abort(reason='changed')
+        if self._validation:
+            return self.async_abort(reason='changed')
+        client, secret = self._pending or (self._config['client_id'], self._config['secret'])
+        self._pending = None
         try:
-            binding, api = await self._validate()
+            self._validation = asyncio.create_task(self._validate(client, secret))
+            binding, api = await self._validation
+        except asyncio.CancelledError:
+            if self._removed and not asyncio.current_task().cancelling():
+                return self.async_abort(reason='changed')
+            self._removed = True
+            raise
         except cloud.CloudError as exc:
-            reason = exc.kind if exc.kind in ('credentials', 'permission', 'plan', 'rate_limit') else 'network'
+            reason = exc.kind if exc.kind in ('credentials', 'permission', 'plan', 'rate_limit', 'compatibility') else 'network'
             return self.async_abort(reason=reason)
         except (LookupError, ValueError, PermissionError):
             return self.async_abort(reason='identity')
         except Exception:
             return self.async_abort(reason='network')
+        finally:
+            self._validation = None
+            self._clear()
         if not self._current():
             return self.async_abort(reason='changed')
-        self._bindings[self._mac] = dict(entry_id=binding.entry_id, device_id=binding.device_id,
-                                         uid=binding.uid, minutes=self._minutes)
-        config = dict(client_id=self._client, secret=self._secret, bindings=self._bindings)
+        bindings = dict(self._bindings)
+        bindings[self._mac] = dict(entry_id=binding.entry_id, device_id=binding.device_id,
+                                   uid=binding.uid, minutes=self._minutes)
+        config = dict(client_id=client, secret=secret, bindings=bindings)
         try:
-            candidate = cloud.CloudMonitor(self.hass, self.config_entry, self._runtime.coordinators[self._mac],
+            candidate = cloud.CloudMonitor(self.hass, self.config_entry, self._owner().coordinators[self._mac],
                                            api, binding, self._minutes, config)
         except Exception:
             return self.async_abort(reason='changed')
         return self._save(config, candidate)
 
-    async def _validate(self):
-        api = cloud.project_client(self.hass, self.config_entry, self._client, self._secret)
-        project = cloud.project_gate(self.hass, self._client)
+    async def _validate(self, client, secret):
+        api = cloud.project_client(self.hass, self.config_entry, client, secret)
+        project = cloud.project_gate(self.hass, client)
         async with project.gate:
             project.check()
             if not self._current():
                 raise ValueError
-            store = self._runtime.device_store
+            store = self._owner().device_store
             device = resolve_device_id(self._accounts(), store.devices, self._mac, self._account)
             try:
                 detail = await api.detail(device)

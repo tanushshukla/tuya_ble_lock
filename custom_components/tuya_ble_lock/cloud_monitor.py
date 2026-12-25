@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntryChange, SIGNAL_CONFIG_ENTRY_
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util.dt import utcnow
 
@@ -91,7 +92,7 @@ def build_monitors(hass, entry):
             except CloudError:
                 return
         data.cloud_monitors[mac] = CloudMonitor(hass, entry, coordinator, api, binding, minutes)
-        coordinator.clear_cloud_reports('idle')
+        coordinator.clear_cloud_reports(data.cloud_monitors[mac]._suspended or 'idle')
 
 
 def replace_monitor(hass, entry, mac, config, candidate):
@@ -107,6 +108,8 @@ def replace_monitor(hass, entry, mac, config, candidate):
     hass.config_entries.async_update_entry(entry, data=updated)
     # An enable followed by disable restores the same values but invalidates older flows.
     data.cloud_revision += 1
+    for invalidate in list(data.cloud_flows.values()):
+        invalidate(mac)
     old = data.cloud_monitors.pop(mac, None)
     if old:
         old.retire()
@@ -122,7 +125,7 @@ def replace_monitor(hass, entry, mac, config, candidate):
 
     if old:
         schedule(old.async_close())
-    if bool(old) != bool(candidate):
+    if mac in data.coordinators:
         for reconcile in data.cloud_platforms:
             schedule(reconcile(mac))
 
@@ -139,7 +142,8 @@ class CloudMonitor:
         self._window = ActivityWindow()
         self._task = self._poll = self._expiry = None
         self._retired = set()
-        self._suspended = None
+        reason = config['bindings'][binding.mac].get('suspended')
+        self._suspended = reason if reason in _SUSPEND else None
         self._remove = []
         self._started = self._ready = False
         self._identity = None
@@ -156,7 +160,14 @@ class CloudMonitor:
         self._remove.append(async_dispatcher_connect(
             self._hass, SIGNAL_CONFIG_ENTRY_CHANGED, self._changed))
         self._remove.append(self._hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._stop))
+        self._remove.append(self._hass.bus.async_listen(EVENT_DEVICE_REGISTRY_UPDATED, self._registry))
         self._check_start()
+
+    @callback
+    def _registry(self, event):
+        # Registry IDs are local to HA. Recheck the pinned SDK mapping on removal.
+        if event.data['action'] == 'remove':
+            self._valid()
 
     async def _stop(self, event):
         await self.async_close()
@@ -229,6 +240,8 @@ class CloudMonitor:
 
     def _pause(self, status):
         """Retire this generation even if cancellation races a quick reload."""
+        for invalidate in list(self._entry.runtime_data.cloud_flows.values()):
+            invalidate(self._binding.mac)
         self._ready = False
         for timer in (self._poll, self._expiry):
             if timer:
@@ -250,11 +263,11 @@ class CloudMonitor:
         if self._retired:
             await asyncio.gather(*self._retired, return_exceptions=True)
 
-    def private_reports(self):
+    def private_reports(self, *, now=None):
         """Read only the selected, still valid generation's unexpired window."""
         if not self._valid():
             return None
-        now = utcnow()
+        now = now or utcnow()
         method, seen = self._window.latest_method(now)
         alarm = self._window.latest_alarm(now)
         rows = self._window.rows(now)
@@ -263,6 +276,10 @@ class CloudMonitor:
             'alert': alarm.isoformat() if alarm else '—',
             'reports': '\n\n'.join(f"{r['type']} · {r['timestamp']}" for r in rows) or '—',
         }
+
+    def report_lifetime(self, now):
+        deadline = self._window.next_expiry(now)
+        return max(0, min(300, (deadline - utcnow()).total_seconds())) if deadline else 300
 
     def _schedule(self, delay):
         if self._interval:
@@ -346,6 +363,22 @@ class CloudMonitor:
             del result
         return 'partial'
 
+    def _set_suspension(self, reason):
+        """Called synchronously after ownership validation. Copy only the changed row."""
+        if self._suspended == reason:
+            return
+        config = self._entry.data['cloud_monitor']
+        rows = dict(config['bindings'])
+        mac = self._binding.mac
+        row = rows[mac] = dict(rows[mac])
+        if reason in _SUSPEND:
+            row['suspended'] = reason
+        else:
+            row.pop('suspended', None)
+        self._suspended = reason
+        self._hass.config_entries.async_update_entry(
+            self._entry, data=dict(self._entry.data, cloud_monitor=dict(config, bindings=rows)))
+
     async def _cycle(self):
         errors = []
         reports = ()
@@ -361,6 +394,8 @@ class CloudMonitor:
                 reports = decode_shadow(self._binding.mac, shadow, utcnow())
                 del shadow
             except CloudError as exc:
+                if exc.kind in _SUSPEND:
+                    raise
                 errors.append(exc.kind)
             coverage = await self._history(window, errors)
         except CloudError as exc:
@@ -369,19 +404,18 @@ class CloudMonitor:
             return
         self._window = window
         state = self._coordinator.state
-        shadow_ok = {r.field for r in reports} == {'battery_percent', 'motor_report'}
-        self._suspended = next((kind for kind in errors if kind in _SUSPEND), None)
+        shadow_ok = self._coordinator.accept_cloud_batch(reports)
+        self._set_suspension(next((kind for kind in errors if kind in _SUSPEND), None))
         # Hitting the page budget alone is expected on a busy lock.
         self._delay = self._interval if shadow_ok and not errors else min(3600, self._delay * 2)
         if coverage == 'complete' and shadow_ok:
             state['cloud_last_sync'] = utcnow()
             status = 'ok'
         else:
-            status = self._suspended or ('rate_limit' if 'rate_limit' in errors else
+            status = self._suspended or ('compatibility' if 'compatibility' in errors else
+                                         'rate_limit' if 'rate_limit' in errors else
                                          'partial' if reports or coverage != 'unavailable' else 'unavailable')
         state.update(cloud_status=status, cloud_coverage=coverage)
-        for report in reports:
-            self._coordinator._accept_observation(report)
         self._publish_activity()
         if not self._suspended and self._api is not None:
             self._schedule(max(self._delay, self._project.until - monotonic()))

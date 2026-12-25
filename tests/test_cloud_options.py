@@ -72,6 +72,186 @@ async def confirm(s, result):
     return out
 
 
+@pytest.mark.parametrize('action', ['expiry', 'disable', 'reload', 'timeout'])
+def test_cached_reports(tmp_path, action):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            if action == 'timeout':
+                async def history(device, start, end, cursor):
+                    return dict(device_id=device, has_more=False,
+                                logs=[dict(code='unlock_card', event_time=end)])
+                s.api.history = history
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            flow = s.ce.options
+            fid = (await flow.async_init(s.entry.entry_id))['flow_id']
+            await flow.async_configure(fid, {'mac': MAC})
+            await flow.async_configure(fid, {'enabled': True, 'show_reports': True})
+            handler = flow._progress[fid]
+            assert 'unlock_card' in str(handler.cur_step)
+            if action == 'timeout':
+                await s.clock.advance(30)
+                await flow.async_configure(fid)
+                await s.clock.advance(270)
+            elif action == 'expiry':
+                await s.clock.advance(60)
+            elif action == 'disable':
+                await prepare(s, minutes=None)
+            else:
+                assert await s.ce.async_reload(s.entry.entry_id)
+            assert fid not in flow._progress and 'unlock_card' not in str(handler.cur_step)
+            assert s.clock.delays == ([86100] if action == 'timeout' else [])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('action', ['timeout', 'reload', 'disable'])
+def test_abandoned_project(tmp_path, action):
+    async def run():
+        async with options(tmp_path) as s:
+            if action == 'disable':
+                await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            fid = (await prepare(s, project=dict(PROJECT, secret='private-new')))['flow_id']
+            handler = s.ce.options._progress[fid]
+            if action == 'timeout':
+                await s.clock.advance(300)
+            elif action == 'reload':
+                assert await s.ce.async_reload(s.entry.entry_id)
+            else:
+                await prepare(s, minutes=None)
+            assert fid not in s.ce.options._progress
+            assert 'private-' not in str(vars(handler)) and not s.clock.timers
+    asyncio.run(run())
+
+
+def test_intervening_project_invalidates_pending_credentials(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            fid = (await prepare(s, project=PROJECT))['flow_id']
+            handler = s.ce.options._progress[fid]
+            second = list(s.records)[1]
+            await confirm(s, await prepare(s, second, 0, dict(PROJECT, secret='private-other')))
+            assert fid not in s.ce.options._progress
+            assert 'private-' not in str(vars(handler)) and not s.clock.timers
+    asyncio.run(run())
+
+
+def test_sibling_edit_during_denial(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, project=PROJECT))
+            second = list(s.records)[1]
+            edit = await prepare(s, second, 0)
+            s.api.errors['detail', 'offline'] = cm.CloudError('permission')
+            await s.entry.runtime_data.cloud_monitors[MAC].async_refresh()
+            assert (await confirm(s, edit))['type'] == 'create_entry'
+            assert s.entry.data['cloud_monitor']['bindings'][MAC]['suspended'] == 'permission'
+            s.reload.assert_not_called()
+        with (patch.object(cm, 'CloudAPI'), patch.object(cm, 'async_get_clientsession')):
+            async with options(tmp_path) as restarted:
+                assert restarted.entry.runtime_data.cloud_monitors[MAC]._suspended == 'permission'
+    asyncio.run(run())
+
+
+def test_withdrawal_during_validation(tmp_path):
+    from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
+
+    async def run():
+        async with options(tmp_path) as s:
+            await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+            s.api.pause, s.api.hold_cancel = 'detail', True
+            s.api.entered.clear()
+            request = await prepare(s, project=dict(PROJECT, secret='private-new'))
+            task = asyncio.create_task(confirm(s, request))
+            await asyncio.wait_for(s.api.entered.wait(), 2)
+            devices = s.accounts[-1].runtime_data.manager.device_map
+            device = devices.pop('offline')
+            s.hass.bus.async_fire(EVENT_DEVICE_REGISTRY_UPDATED, {'action': 'remove', 'device_id': 'id'})
+            await asyncio.sleep(0)
+            devices['offline'] = device
+            s.api.release.set()
+            assert (await task)['reason'] == 'changed'
+            assert s.entry.data['cloud_monitor']['secret'] == PROJECT['secret']
+            assert not s.entry.runtime_data.cloud_flows and not s.clock.timers
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('reload', [True, False])
+def test_rapid_toggle_inflight_add(tmp_path, reload):
+    from homeassistant.helpers.entity_platform import EntityPlatform
+
+    async def run():
+        async with options(tmp_path) as s:
+            add = EntityPlatform.async_add_entities
+            entered, release = asyncio.Event(), asyncio.Event()
+            runtime = s.entry.runtime_data
+
+            async def delayed(platform, entities, *args, **kwargs):
+                if len(entities) == 6:
+                    entered.set()
+                    await release.wait()
+                await add(platform, entities, *args, **kwargs)
+
+            async def enable():
+                request = await prepare(s, minutes=0, project=PROJECT)
+                await s.ce.options.async_configure(request['flow_id'], {})
+
+            with patch.object(EntityPlatform, 'async_add_entities', delayed):
+                await enable()
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    await prepare(s, minutes=None)
+                    if reload:
+                        task = asyncio.create_task(s.ce.async_reload(s.entry.entry_id))
+                        await asyncio.sleep(0)
+                    else:
+                        await enable()
+                finally:
+                    release.set()
+                if reload:
+                    assert await task
+                await s.hass.async_block_till_done()
+            assert not runtime.cloud_tasks and not s.writes
+            rows = [r.entity_id for r in er.async_entries_for_config_entry(er.async_get(s.hass), s.entry.entry_id)
+                    if r.unique_id.startswith(MAC + '_cloud') and s.hass.states.get(r.entity_id)]
+            assert len(rows) == (0 if reload else 5)
+    asyncio.run(run())
+
+
+def test_dynamic_partial_failures(tmp_path):
+    from homeassistant.helpers.entity_platform import EntityPlatform
+    from custom_components.tuya_ble_lock.sensor import CloudActivity
+
+    async def run():
+        async with options(tmp_path) as s:
+            add = EntityPlatform.async_add_entities
+            remove = CloudActivity.async_remove
+            attempts = []
+
+            async def partial(platform, entities, *args, **kwargs):
+                if len(entities) == 6 and not attempts:
+                    attempts.append('add')
+                    await add(platform, entities[:2], *args, **kwargs)
+                    raise RuntimeError('private-add')
+                await add(platform, entities, *args, **kwargs)
+
+            async def fail_once(entity, **kwargs):
+                if attempts == ['add']:
+                    attempts.append('remove')
+                    raise RuntimeError('private-remove')
+                await remove(entity, **kwargs)
+
+            with patch.object(EntityPlatform, 'async_add_entities', partial), patch.object(CloudActivity, 'async_remove', fail_once):
+                await confirm(s, await prepare(s, minutes=0, project=PROJECT))
+                registry = er.async_get(s.hass)
+                rows = [r.entity_id for r in er.async_entries_for_config_entry(registry, s.entry.entry_id)
+                        if r.unique_id.startswith(MAC + '_cloud')]
+                assert len(rows) == 5 and all(s.hass.states.get(k) for k in rows)
+                await prepare(s, minutes=None)
+                await s.hass.async_block_till_done()
+                assert attempts == ['add', 'remove'] and not any(s.hass.states.get(k) for k in rows)
+    asyncio.run(run())
+
+
 def test_options(tmp_path, caplog):
     async def run():
         async with options(tmp_path) as s:

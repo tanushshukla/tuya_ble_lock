@@ -42,6 +42,11 @@ def client(session):
     return api.CloudAPI(session, 'private-client', 'private-secret')
 
 
+def test_missing_session_chain_fails_closed():
+    with pytest.raises(api.CloudError, match='^compatibility$'):
+        asyncio.run(client(SimpleNamespace()).detail(DEVICE))
+
+
 def test_signed_reads(caplog):
     session = Session(*[(200, body, {}) for body in (TOKEN, OK, OK, OK, OK, TOKEN, OK)])
     cloud = client(session)

@@ -71,6 +71,7 @@
       "identity": "Check that the chosen official account is loaded and matches the registration and EU project device.",
       "credentials": "Supply both EU project credentials.",
       "permission": "Access denied. Check EU project permissions and account linking.",
+      "compatibility": "The Home Assistant HTTP client is incompatible. Check integration updates.",
       "plan": "Check the EU project's IoT Core service status.",
       "rate_limit": "Shared project rate limit reached. Retry later.",
       "network": "Unable to validate. Check connectivity and EU project credentials."

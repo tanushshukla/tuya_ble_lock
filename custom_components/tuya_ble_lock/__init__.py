@@ -281,6 +281,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data: TuyaBLELockData = entry.runtime_data
     monitors = getattr(data, 'cloud_monitors', {})
+    for invalidate in list(getattr(data, 'cloud_flows', {}).values()):
+        invalidate(None)
     # Block new work on every lock before waiting for any one connection.
     for coordinator in data.coordinators.values():
         coordinator._stopping = True

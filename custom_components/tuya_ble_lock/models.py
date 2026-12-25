@@ -26,6 +26,7 @@ class TuyaBLELockData:
     sharing: dict[str, SharingAdapter] = field(default_factory=dict)
     cloud_monitors: dict[str, CloudMonitor] = field(default_factory=dict)
     cloud_revision: int = 0
+    cloud_flows: dict[str, Callable[[str | None], None]] = field(default_factory=dict)
     cloud_platforms: list[Callable[[str], Awaitable[None]]] = field(default_factory=list)
     cloud_tasks: set[asyncio.Task] = field(default_factory=set)
 

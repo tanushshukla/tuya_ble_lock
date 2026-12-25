@@ -370,6 +370,76 @@ def test_reload_revocation(tmp_path, change):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('kind', ['permission', 'plan'])
+def test_suspension_reload(tmp_path, kind):
+    async def run():
+        async with setup(tmp_path, (15, 15)) as s:
+            s.api.errors['detail', 'offline'] = CloudError(kind)
+            await s.monitors[0].async_refresh()
+            api = s.client.return_value = Transport(s.clock, s.api.details)
+            assert await s.hass.config_entries.async_reload(s.entry.entry_id)
+            await s.clock.advance(3)
+            assert [c[1] for c in api.calls] == ['offline1'] * 3
+            data = s.entry.runtime_data
+            assert data.coordinators[MAC].state['cloud_status'] == kind
+            await data.cloud_monitors[MAC].async_refresh()
+            assert data.coordinators[MAC].state['cloud_status'] == 'ok'
+            assert 'suspended' not in s.entry.data['cloud_monitor']['bindings'][MAC]
+    asyncio.run(run())
+
+
+def test_shadow_denial_stops_before_history(tmp_path):
+    async def run():
+        async with setup(tmp_path) as s:
+            s.api.errors['shadow', 'offline'] = CloudError('plan')
+            await s.monitors[0].async_refresh()
+            assert [c[0] for c in s.api.calls] == ['detail', 'shadow']
+            assert s.entry.data['cloud_monitor']['bindings'][MAC]['suspended'] == 'plan'
+    asyncio.run(run())
+
+
+def test_registry_removal_without_activity(tmp_path):
+    from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
+
+    async def run():
+        async with setup(tmp_path, (0, 0)) as s:
+            async def empty(device, *args):
+                return dict(device_id=device, has_more=False, logs=[])
+            s.api.history = empty
+            for monitor in s.monitors:
+                await monitor.async_refresh()
+            assert not s.clock.timers and s.state['battery_percent'] == 82
+            del s.account.runtime_data.manager.device_map['offline']
+            s.hass.bus.async_fire(EVENT_DEVICE_REGISTRY_UPDATED, {
+                'action': 'remove', 'device_id': 'registry-id',
+                'device': {'identifiers': {('tuya', 'offline')}}})
+            await s.hass.async_block_till_done()
+            assert s.state['battery_percent'] is None and s.state['cloud_status'] == 'identity'
+            assert list(s.data.coordinators.values())[1].state['battery_percent'] == 82
+            assert len(s.api.calls) == 4
+    asyncio.run(run())
+
+
+def test_shadow_batch_conflict(tmp_path):
+    async def run():
+        async with setup(tmp_path, (0,)) as s:
+            await s.monitors[0].async_refresh()
+            sync = s.state['cloud_last_sync']
+            await s.clock.advance(1)
+            shadow = await s.api.shadow('offline')
+            battery = shadow['properties'][0]
+            battery['value'] = 44
+            shadow['properties'].append(dict(battery, value=45))
+            s.api.shadow = AsyncMock(return_value=shadow)
+            seen = []
+            remove = s.data.coordinators[MAC].async_add_listener(lambda: seen.append(s.state['battery_percent']))
+            await s.monitors[0].async_refresh()
+            remove()
+            assert seen == [None] and s.state['cloud_status'] == 'partial'
+            assert s.state['cloud_last_sync'] == sync and s.state['motor_report'] == 0
+    asyncio.run(run())
+
+
 def test_project_reload(tmp_path):
     async def run():
         async with setup(tmp_path, (15, 0)) as s:
