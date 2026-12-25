@@ -324,6 +324,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             if not self._runtime:
                 return self.async_abort(reason='unloaded')
             self._original = deepcopy(self.config_entry.data.get('cloud_monitor'))
+            self._revision = self._runtime.cloud_revision
             self._monitors = self._runtime.cloud_monitors.copy()
             self._bindings = dict((self._original or {}).get('bindings', {}))
             locks = {mac: f'{c.device_name} ({mac})' for mac, c in self._runtime.coordinators.items()
@@ -344,6 +345,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         entry = self.config_entry
         return (entry.state == config_entries.ConfigEntryState.LOADED
                 and getattr(entry, 'runtime_data', None) is self._runtime
+                and self._runtime.cloud_revision == self._revision
                 and self._runtime.cloud_monitors == self._monitors
                 and entry.data.get('cloud_monitor') == self._original)
 

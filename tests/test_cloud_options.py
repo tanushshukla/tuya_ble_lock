@@ -144,6 +144,31 @@ def test_stale_validation_cannot_undo_disable(tmp_path):
     asyncio.run(run())
 
 
+def test_late_first_enable_cannot_reverse_other_project_disable(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            runtime = s.entry.runtime_data
+            s.api.pause = 'detail'
+            first = asyncio.create_task(confirm(s, await prepare(s, project=PROJECT)))
+            try:
+                await asyncio.wait_for(s.api.entered.wait(), 2)
+                other = dict(client_id='private-other', secret='private-other-secret')
+                s.client.return_value = Transport(s.clock, s.api.details)
+                result = await prepare(s, project=other)
+                assert (await asyncio.wait_for(confirm(s, result), 2))['type'] == 'create_entry'
+                assert s.entry.data['cloud_monitor']['client_id'] == other['client_id']
+                assert (await prepare(s, minutes=None))['type'] == 'create_entry'
+                assert s.entry.data == {'monitor_hub': True} and not runtime.cloud_monitors
+            finally:
+                s.api.release.set()
+                late = await first
+            assert late['type'] == 'abort' and late['reason'] == 'changed'
+            assert s.entry.runtime_data is runtime and not runtime.cloud_monitors
+            assert s.entry.data == {'monitor_hub': True} and not s.clock.timers
+            assert runtime.cloud_revision == 2
+    asyncio.run(run())
+
+
 def test_restart_without_account_then_offline_disable(tmp_path):
     async def run():
         async with options(tmp_path) as s:

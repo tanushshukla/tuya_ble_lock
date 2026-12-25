@@ -105,6 +105,8 @@ def replace_monitor(hass, entry, mac, config, candidate):
     # No await from here. Drain cancelled reads separately; a late response
     # cannot publish after withdrawal, even if its transport ignores cancellation.
     hass.config_entries.async_update_entry(entry, data=updated)
+    # An enable followed by disable restores the same values but invalidates older flows.
+    data.cloud_revision += 1
     old = data.cloud_monitors.pop(mac, None)
     if old:
         old.retire()
