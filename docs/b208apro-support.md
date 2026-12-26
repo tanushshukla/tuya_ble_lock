@@ -75,8 +75,10 @@ account regions and sign-in challenges is unverified.
 2. Open **Configure** on the Tuya BLE Lock hub, select the lock by address
    and choose the Bluetooth key import. Select the official account explicitly,
    including for an older registration with cloud reports enabled.
-3. Enter the Smart Life email, password and country calling code. The integration
-   checks the device ID, product, UUID and full local key against the official
+3. Enter the Smart Life email, password and country calling code (digits only).
+   The Smart Life user ID must match the selected official Tuya account before
+   the device lookup. Access to a shared device through a different account
+   is insufficient. The integration checks the device ID, product, UUID and full local key against the official
    account and registration before saving. If validation fails, check the
    account and registration before retrying. Never post raw responses.
 4. After the hub reloads, reopen **Configure** to check availability. Check
@@ -89,7 +91,8 @@ mobile session. Treat config storage and backups as secrets. To remove the
 imported pair, select that lock in **Configure** and choose Bluetooth key
 removal. This leaves the registration, Smart Life pairing, other locks and
 cloud settings intact. Older backups can still contain the keys, and restoring
-one can restore a binding. A hub reload briefly interrupts all its locks.
+one can restore a binding. To replace an imported pair, first remove it
+explicitly. A hub reload briefly interrupts all its locks.
 
 ## Optional EU cloud monitoring
 
