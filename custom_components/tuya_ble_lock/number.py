@@ -6,13 +6,13 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .entity import TuyaBLELockEntity
+from .entity import SettingEntity, TuyaBLELockEntity, setting_entities
 from .models import TuyaBLELockData
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
-    entities = []
+    entities = setting_entities(data, entry, {'auto_lock_time': AutoLockDelay})
     for mac, coordinator in data.coordinators.items():
         profile = coordinator.profile or {}
         entities_cfg = profile.get("entities", {})
@@ -21,6 +21,26 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(TuyaBLEAutoLockTimeNumber(coordinator, entry, cfg))
     if entities:
         async_add_entities(entities)
+
+
+class AutoLockDelay(SettingEntity, NumberEntity):
+    _attr_icon = 'mdi:timer-lock-outline'
+    _attr_mode = NumberMode.BOX
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_native_step = 1
+
+    def __init__(self, coordinator, entry, key: str) -> None:
+        super().__init__(coordinator, entry, key)
+        self._attr_native_min_value = self.setting.minimum
+        self._attr_native_max_value = self.setting.maximum
+
+    @property
+    def native_value(self) -> int | None:
+        return self.value
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self.coordinator.async_change_setting(self.setting.key, int(value))
 
 
 class TuyaBLEAutoLockTimeNumber(TuyaBLELockEntity, NumberEntity, RestoreEntity):

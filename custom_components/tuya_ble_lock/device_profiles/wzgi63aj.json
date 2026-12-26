@@ -3,6 +3,11 @@
   "name": "Smart Lock (H01)", "monitor_only": true,
   "capabilities": {"ble": ["read"], "tuya": []},
   "entities": {"battery_sensor": {"dp": [8]}},
+  "settings": {
+    "passage_mode": {"dp": 33, "code": "automatic_lock", "kind": "bool", "inverted": true},
+    "auto_lock_time": {"dp": 36, "code": "auto_lock_time", "kind": "value", "minimum": 1, "maximum": 1800},
+    "volume": {"dp": 31, "code": "beep_volume", "kind": "enum", "options": ["mute", "low", "normal", "high"]}
+  },
   "state_map": {
     "8": {"key": "battery_percent", "parse": "battery_percent"},
     "47": {"key": "motor_report", "parse": "motor_report"}

@@ -1,0 +1,36 @@
+# Lock settings for B208APRO and H01
+
+These entities appear once the lock's Bluetooth keys are imported.
+
+| Entity | B208APRO | H01 |
+| --- | --- | --- |
+| Passage mode (switch) | Yes | Yes |
+| Auto-lock delay (number) | 5–20 s | 1–1800 s |
+| Keypad sound (select) | Low, normal, high | Low, normal, high |
+| Voice language (select) | Yes | No |
+| Unlock method (sensor, read-only) | Yes | No |
+
+They have been tested against a simulated lock only. See the [TODO](../TODO.md)
+for what still needs a real door.
+
+## Passage mode
+
+Smart Life calls this Normally Open Mode. When it is on, the lock stops locking
+itself, so the door stays open after the next unlock.
+
+> **Security:** Home Assistant sends no Lock when you turn passage mode off. The
+> door can still be unlocked. Press Lock and check it.
+
+Turning it on sends no Unlock.
+
+## Where values come from
+
+Each change is sent once. The new value appears only after the lock reports it
+back; otherwise the action fails and the old value stays. Nothing is resent.
+
+The `source` attribute shows the origin of the current value:
+
+- `lock`: reported over Bluetooth.
+- `smart_life`: relayed by the Smart Life app through the official Tuya integration.
+- `restored`: the last value before Home Assistant restarted. A change made in
+  Smart Life while Home Assistant was off is missed until the next report.

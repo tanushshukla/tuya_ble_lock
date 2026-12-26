@@ -23,6 +23,7 @@ from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
 from .capabilities import Capabilities, imported_material, v2_material
 from .cloud_identity import resolve_device_id
 from .control import DP_LOCK, DP_MOTOR, DP_UNLOCK, REFUSALS, STALE_KEY_RESULTS, Refused, StaleControlKey
+from .settings import Change
 from .device_profiles import H01, MONITOR_PRODUCTS, valid_address
 from .device_store import DeviceStore
 from .const import (
@@ -461,7 +462,7 @@ class TuyaBLELockSession:
                     and self._capabilities.allows('ble', 'read'))
 
     async def async_control(self, action: str, key=None) -> bool | None:
-        """Send Lock or Unlock once and wait for the lock's own answer.
+        """Send Lock, Unlock or one setting once and wait for the lock's own answer.
 
         True means the lock confirmed it. None means the command may have been
         received but nothing confirmed it, so the caller must not repeat it.
@@ -471,6 +472,8 @@ class TuyaBLELockSession:
             dp, dp_type, value = DP_LOCK, 1, b'\x01'
         elif action == 'unlock' and key is not None:
             dp, dp_type, value = DP_UNLOCK, 0, key.unlock_payload(timestamp)
+        elif action == 'set' and isinstance(key, Change):
+            dp, dp_type, value = key.dp, key.kind, key.raw
         else:
             raise ValueError(action)
         async with self._lock:
@@ -495,7 +498,13 @@ class TuyaBLELockSession:
                         received = True
                     for report in self._extract_dps_from_frame(frame):
                         raw = report['raw']
-                        if report['id'] == DP_UNLOCK and action == 'unlock':
+                        if action == 'set':
+                            # Some Tuya locks acknowledge a setting and then ignore it.
+                            if report['id'] == dp and raw == value:
+                                return True
+                            if report['id'] == dp and received:
+                                raise Refused('The lock kept its old setting')
+                        elif report['id'] == DP_UNLOCK and action == 'unlock':
                             result = key.unlock_result(raw, timestamp)
                             if result == 0:
                                 return True

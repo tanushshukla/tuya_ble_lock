@@ -20,6 +20,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .device_profiles import parse_dp_value
 from .dispatch import Dispatcher
 from .observations import CURRENT_FIELDS, REPORT_TIMES, Evidence, Observation
+from .settings import BLOCKED, Change, load_settings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +84,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 self.state[key] = None
 
         self._monitor = profile.get('monitor_only', False)
+        self.settings = load_settings(profile)
+        self.setting_values: dict[str, tuple[Any, str]] = {}  # key: (value, source)
         self._expiry_timer: asyncio.TimerHandle | None = None
         self._state_timer: asyncio.TimerHandle | None = None
         self._motor_link = None  # Session key (new per handshake) behind the last motor report
@@ -277,12 +280,49 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             )
         self.async_update_listeners()
 
+    @callback
+    def accept_setting(self, key: str, value, source: str) -> None:
+        if value is not None and not self._stopping and self.setting_values.get(key) != (value, source):
+            self.setting_values[key] = value, source
+            self.async_update_listeners()
+
+    def _accept_settings(self, dps: list[dict]) -> None:
+        for dp in dps:
+            for setting in self.settings.values():
+                if dp.get('id') == setting.dp and isinstance(dp.get('raw'), bytes):
+                    self.accept_setting(setting.key, setting.decode(dp['raw']), 'lock')
+
+    def tuya_setting(self, key: str):
+        """Smart Life's last relayed value, only from the account bound to this lock."""
+        try:
+            if self._session._v2_material() is None:
+                return None
+            account = self._entry.data['ble_bindings'][self._mac]['entry_id']
+            entry = next(e for e in self.hass.config_entries.async_entries('tuya') if e.entry_id == account)
+            status = entry.runtime_data.manager.device_map[self.device_id].status
+            return self.settings[key].from_tuya(status.get(self.settings[key].code))
+        except (AttributeError, LookupError, StopIteration, TypeError, ValueError, RuntimeError):
+            return None  # The official integration is optional and can reload at any time.
+
+    async def async_change_setting(self, key: str, value) -> None:
+        setting = self.settings[key]
+        try:
+            change = Change(setting.dp, setting.kind, setting.encode(value))
+        except ValueError:
+            raise HomeAssistantError(
+                'Mute is not sent because it can stop the motor of some Tuya locks' if value in BLOCKED
+                else 'This lock does not support that value') from None
+        # The confirming report updates the entity. Nothing is shown on trust.
+        await self._async_request_control('set', change)
+
     def _process_dp_reports(self, dps: list[dict]) -> None:
         """Update state from DP reports using profile's state_map."""
         if self._monitor:
             if self._stopping or not self._session.authenticated:
                 return
+            _LOGGER.debug('Reported data points: %s', [dp.get('id') for dp in dps])
             received = datetime.now(UTC)
+            self._accept_settings(dps)
             # Frames within one callback are ordered but share a receipt time.
             latest: dict[str, int] = {}
             for dp in dps:
@@ -645,8 +685,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         lock_cfg = self._profile.get("entities", {}).get("lock", {})
         return lock_cfg.get("unlock_dp", 71)
 
-    async def _async_request_control(self, action: str) -> None:
-        outcome = await self.dispatcher.async_request(action)
+    async def _async_request_control(self, action: str, change: Change | None = None) -> None:
+        outcome = await self.dispatcher.async_request(action, change=change)
         if outcome != 'accepted':
             raise HomeAssistantError(self.dispatcher.reason or 'The lock did not accept the command')
 

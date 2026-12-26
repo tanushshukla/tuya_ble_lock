@@ -1,5 +1,7 @@
 ## B208APRO and H01: Bluetooth Lock and Unlock
 
+**0.4.0b9 (changes since 0.4.0b8):** New **Passage mode** switch, auto-lock delay and keypad sound for both models, plus voice language and a read-only unlock method on B208APRO. Tested against a simulated lock only. See [lock settings](docs/lock-settings.md) and the [TODO](TODO.md).
+
 **0.4.0b8 (changes since 0.4.0b7):** The lock entity shows **Unknown** once its last report is more than five minutes old and the connection that delivered it has closed. Lock and Unlock stay available in every state. Removing a lock's Bluetooth keys or the hub also deletes the stored unlock code.
 
 **0.4.0b7 (changes since 0.4.0b6):** Both models gain a native lock entity with **Lock** and **Unlock**, also available in the Lock manager. Commands go over the authenticated Bluetooth Security V2 session. Unlock needs a code that Home Assistant reads from your own Tuya Developer project, so set up Developer monitoring and unlock the door once in Smart Life first. See [how it works and its limits](docs/lock-authorization.md). Fingerprints and PINs still have to be managed in Smart Life.

@@ -6,13 +6,14 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .entity import TuyaBLELockEntity
+from .entity import SettingEntity, TuyaBLELockEntity, setting_entities
 from .models import TuyaBLELockData
+from .settings import BLOCKED
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
-    entities = []
+    entities = setting_entities(data, entry, {'volume': SettingSelect, 'language': SettingSelect})
     for mac, coordinator in data.coordinators.items():
         profile = coordinator.profile or {}
         vol_cfg = profile.get("entities", {}).get("volume_select")
@@ -21,6 +22,26 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(TuyaBLEVolumeSelect(coordinator, entry, options))
     if entities:
         async_add_entities(entities)
+
+
+class SettingSelect(SettingEntity, SelectEntity):
+    _attr_entity_category = EntityCategory.CONFIG
+
+    @property
+    def icon(self) -> str:
+        return {'volume': 'mdi:volume-high', 'language': 'mdi:translate'}[self.setting.key]
+
+    @property
+    def options(self) -> list[str]:
+        """A blocked value is listed only while the lock already uses it."""
+        return [o for o in self.setting.options if o not in BLOCKED or o == self.value]
+
+    @property
+    def current_option(self) -> str | None:
+        return self.value
+
+    async def async_select_option(self, option: str) -> None:
+        await self.coordinator.async_change_setting(self.setting.key, option)
 
 
 class TuyaBLEVolumeSelect(TuyaBLELockEntity, SelectEntity, RestoreEntity):

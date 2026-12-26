@@ -10,7 +10,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util.dt import utcnow
 
 from .cloud_monitor import call_later
-from .entity import TuyaBLELockEntity, register_cloud_entities
+from .entity import SettingEntity, TuyaBLELockEntity, register_cloud_entities, setting_entities
 from .models import TuyaBLELockData
 from .observations import REPORT_TIMES
 
@@ -26,7 +26,7 @@ def _cloud_entities(coordinator, entry):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
-    entities = []
+    entities = setting_entities(data, entry, {'unlock_mode': UnlockMode})
     for mac, coordinator in data.coordinators.items():
         profile = coordinator.profile or {}
         entities_cfg = profile.get("entities", {})
@@ -87,6 +87,21 @@ class TuyaBLEBatterySensor(TuyaBLELockEntity, SensorEntity, RestoreEntity):
                     self.coordinator.state["battery_percent"] = int(float(last.state))
                 except (ValueError, TypeError):
                     pass
+
+
+class UnlockMode(SettingEntity, SensorEntity):
+    """Read-only: requiring two credentials from here could lock someone out."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def options(self) -> list[str]:
+        return list(self.setting.options)
+
+    @property
+    def native_value(self) -> str | None:
+        return self.value
 
 
 class MotorReport(TuyaBLELockEntity, SensorEntity):

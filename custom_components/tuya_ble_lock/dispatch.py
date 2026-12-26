@@ -36,11 +36,11 @@ class Dispatcher:
     def eligible(self, action: str) -> bool:
         """The owner imported this lock's keys. It may still be asleep or out of range."""
         c = self._coordinator
-        if c._stopping or action not in ('lock', 'unlock') or not c._session.can_persist:
+        if c._stopping or action not in ('lock', 'unlock', 'set') or not c._session.can_persist:
             return False
-        return action == 'lock' or c.control_keys.available(c.mac, c.device_id)
+        return action != 'unlock' or c.control_keys.available(c.mac, c.device_id)
 
-    async def async_request(self, action: str, *, authorize=None) -> str:
+    async def async_request(self, action: str, *, authorize=None, change=None) -> str:
         """Wait for a turn, connect if needed, then send at most one accepted command."""
         c = self._coordinator
         outcome = 'rejected'
@@ -56,7 +56,7 @@ class Dispatcher:
                 return outcome
             self._sent, self.reason = False, None
             try:
-                key = None
+                key = change
                 if action == 'unlock':
                     key = c.control_key
                     if key is None:
@@ -129,7 +129,8 @@ class Dispatcher:
             confirmed = None
         if confirmed is True:
             return 'accepted'
-        self.reason = 'The lock did not confirm. Check the door before trying again'
+        self.reason = ('The lock did not confirm the new setting. Check it in Smart Life' if action == 'set'
+                       else 'The lock did not confirm. Check the door before trying again')
         return 'uncertain'
 
     async def _async_guarded(self, select, send, authorize, *, readback=None) -> str:

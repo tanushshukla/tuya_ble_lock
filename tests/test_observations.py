@@ -125,7 +125,7 @@ def monitor():
     hass = NS(loop=loop, bus=Mock(), async_create_task=loop.create_task)
     entry = NS(async_on_unload=Mock(), pref_disable_polling=True,
                async_create_background_task=lambda hass, coro, name: loop.create_task(coro))
-    session = NS(authenticated=False, is_connected=False, failure_stage='device info',
+    session = NS(can_persist=False, authenticated=False, is_connected=False, failure_stage='device info',
                  set_dp_report_callback=Mock(), async_connect_single_attempt=AsyncMock(return_value=False),
                  async_disconnect=AsyncMock(), _collect=AsyncMock(return_value=[]),
                  _dispatch_dp_reports=Mock())

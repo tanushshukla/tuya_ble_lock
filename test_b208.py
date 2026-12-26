@@ -27,6 +27,8 @@ class B208Tests(unittest.TestCase):
             "async_setup_entry",
             _DIAG_KEYS=[("login_key", "Key", "key")],
             TuyaBLEDiagnosticSensor=lambda *_: "secret",
+            setting_entities=lambda *_: [],
+            UnlockMode=None,
         )
         added = []
         asyncio.run(setup(None, entry, added.extend))
@@ -201,6 +203,9 @@ class B208Tests(unittest.TestCase):
                 MotorReport=lambda *_: "motor",
                 TuyaBLEPersistentConnectionSwitch=lambda *_: "persistent",
                 MotorLock=lambda *_: "lock",
+                setting_entities=lambda *_: [],
+                UnlockMode=None,
+                PassageMode=None,
             )
             asyncio.run(setup(None, entry, added.extend))
         self.assertEqual(added, ["battery", "motor", "lock", "persistent"])

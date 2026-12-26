@@ -6,13 +6,13 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .entity import TuyaBLELockEntity
+from .entity import SettingEntity, TuyaBLELockEntity, setting_entities
 from .models import TuyaBLELockData
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
-    entities = []
+    entities = setting_entities(data, entry, {'passage_mode': PassageMode})
     for mac, coordinator in data.coordinators.items():
         entities.append(TuyaBLEPersistentConnectionSwitch(coordinator, entry))
         if coordinator.profile.get('monitor_only'):
@@ -25,6 +25,24 @@ async def async_setup_entry(hass, entry, async_add_entities):
             entities.append(TuyaBLEPassageModeSwitch(coordinator, entry))
     if entities:
         async_add_entities(entities)
+
+
+class PassageMode(SettingEntity, SwitchEntity):
+    """Stay open after the next unlock. Changing it sends no Lock or Unlock."""
+
+    @property
+    def is_on(self) -> bool | None:
+        return self.value
+
+    @property
+    def icon(self) -> str:
+        return 'mdi:door-open' if self.is_on else 'mdi:lock-clock'
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_change_setting(self.setting.key, True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_change_setting(self.setting.key, False)
 
 
 class TuyaBLEDoubleLockSwitch(TuyaBLELockEntity, SwitchEntity, RestoreEntity):

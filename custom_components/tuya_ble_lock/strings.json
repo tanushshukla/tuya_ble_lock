@@ -53,6 +53,10 @@
       "tuya_transport": { "name": "Tuya reporting" },
       "failure_stage": { "name": "BLE failure stage" },
       "command_outcome": { "name": "Last command outcome" },
+      "unlock_mode": {
+        "name": "Unlock method",
+        "state": { "single_unlock": "Single credential", "combination": "Two credentials" }
+      },
       "battery": { "name": "Battery" },
       "battery_state": { "name": "Battery state" },
       "uuid": { "name": "UUID" },
@@ -63,11 +67,19 @@
     "switch": {
       "ble_persistent_connection": { "name": "Persistent connection (occupies BLE and may delay phone access)" },
       "auto_lock": { "name": "Auto-lock" },
+      "passage_mode": { "name": "Passage mode" },
       "double_lock": { "name": "Double lock" },
       "persistent_connection": { "name": "Persistent connection" }
     },
     "select": {
-      "volume": { "name": "Keypad sound" }
+      "volume": {
+        "name": "Keypad sound",
+        "state": { "mute": "Mute", "low": "Low", "normal": "Normal", "high": "High" }
+      },
+      "language": {
+        "name": "Voice language",
+        "state": { "chinese_simplified": "Chinese (Simplified)", "english": "English", "spanish": "Spanish" }
+      }
     },
     "number": {
       "auto_lock_time": { "name": "Auto-lock delay" }
