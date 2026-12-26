@@ -33,6 +33,7 @@ async def installation(tmp_path, *, grants=('lock', 'unlock'), product='0w6ulw3t
         minor_version=1, data={}, options={}, source='user', unique_id='hub',
         discovery_keys=MappingProxyType({}), subentries_data=None)
     ble, cloud = Route('ble'), Route('tuya')
+    ble.product_id = product
     ble.requires_v2 = False
     ble.missing_v2_account = False
     ble.grants = set(grants)

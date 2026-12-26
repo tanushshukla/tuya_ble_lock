@@ -31,6 +31,10 @@ class Dispatcher:
             return None
         product = c.profile['product_id']
         ble = c._session
+        # A conflicting target invalidates both routes, even when BLE is offline.
+        session_product = getattr(ble, 'product_id', None)
+        if type(session_product) is not str or session_product != product:
+            return None
         if ble.authenticated and authorization.allowed(product, action, 'ble', binding):
             if (generation := _generation(ble)) is not None:
                 return ble, generation

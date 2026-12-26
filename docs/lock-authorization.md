@@ -45,9 +45,11 @@ lists `bleManualLock` separately from `bleUnlock(lockUserId)`. App support
 grants Home Assistant no access.
 
 The [offline adapter](../custom_components/tuya_ble_lock/manual_lock.py) models
-one exchange with decoded booleans. The dispatcher checks the binding against
-the profile. The adapter requires an explicitly eligible profile product and
-a matching session product before and after the exchange. A future transport must independently
+one exchange with decoded booleans. Before selecting either route, the dispatcher
+requires the BLE session product to match the profile. A missing or mismatched
+product blocks cloud fallback. Authorization checks the binding against that
+profile. The adapter checks its eligible product against the session before
+and after the exchange. A future transport must independently
 correlate a fresh response to that exact request and preserve all candidates,
 including duplicates. Request identity is local to the test exchange. No wire
 correlation mechanism has been verified. A DP presence check, cached value,

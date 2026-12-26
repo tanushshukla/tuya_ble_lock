@@ -81,6 +81,7 @@ async def exercise_command(tmp_path, scenario, monkeypatch):
         target = manager.snapshot()['locks'][0]['target']
         c = manager.resolve(target)
         route = Route('ble')
+        route.product_id = BETA['product_id']
         monkeypatch.setattr(c, '_session', route)
         binding = dict(product_id=BETA['product_id'], registration=entry.runtime_data.device_store.registration(MAC),
                        account_stamp='original', grant=True)

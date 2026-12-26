@@ -307,6 +307,32 @@ def test_refresh_never_commands():
 
 
 @pytest.mark.parametrize('product, other', [('0w6ulw3t', 'wzgi63aj'), ('wzgi63aj', '0w6ulw3t')])
+@pytest.mark.parametrize('authenticated', [True, False])
+def test_cross_product_session_rejects_both_routes(monkeypatch, product, other, authenticated):
+    from custom_components.tuya_ble_lock.manual_lock import ManualLock, Response
+
+    async def run():
+        c, ble, cloud = monitor(product=product)
+        for route in ('ble', 'tuya'):
+            monkeypatch.setitem(authorization._VERIFIERS, (product, 'lock', route), lambda b: True)
+        ble.product_id = other
+        ble.authenticated = authenticated
+        requests = []
+
+        async def exchange(request):
+            requests.append(request)
+            return (Response(request, 0, 46, 'bool', True, 'response'),)
+
+        ble.async_control = ManualLock(other, ble, exchange).async_control
+        outcome = await confirmed(c, 'lock')
+        assert (outcome, len(requests), cloud.calls) == ('rejected', 0, 0)
+        assert not c.dispatcher.eligible('lock')
+        await c.async_shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('product, other', [('0w6ulw3t', 'wzgi63aj'), ('wzgi63aj', '0w6ulw3t')])
 @pytest.mark.parametrize('case, expected', [
     ('success', 'accepted'), ('failure', 'rejected'),
     ('denied', 'rejected'), ('unconfirmed', 'rejected'),
