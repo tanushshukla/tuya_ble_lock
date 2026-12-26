@@ -1,6 +1,6 @@
 ## B208APRO and H01: Bluetooth Lock and Unlock
 
-**0.4.0b9 (changes since 0.4.0b8):** New **Passage mode** switch, auto-lock delay and keypad sound for both models, plus voice language and a read-only unlock method on B208APRO. Tested against a simulated lock only. See [lock settings](docs/lock-settings.md) and the [TODO](TODO.md).
+**0.4.0b10 (changes since 0.4.0b8):** New **Passage mode** switch, auto-lock delay and keypad sound for both models, plus voice language and a read-only unlock method on B208APRO. Tested against a simulated lock only. See [lock settings](docs/lock-settings.md) and the [TODO](TODO.md).
 
 **0.4.0b8 (changes since 0.4.0b7):** The lock entity shows **Unknown** once its last report is more than five minutes old and the connection that delivered it has closed. Lock and Unlock stay available in every state. Removing a lock's Bluetooth keys or the hub also deletes the stored unlock code.
 

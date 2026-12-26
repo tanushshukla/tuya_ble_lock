@@ -30,6 +30,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class PassageMode(SettingEntity, SwitchEntity):
     """Stay open after the next unlock. Changing it sends no Lock or Unlock."""
 
+    # Keeps it out of "turn on everything here" and of default voice assistant exposure.
+    _attr_entity_category = EntityCategory.CONFIG
+
     @property
     def is_on(self) -> bool | None:
         return self.value

@@ -23,6 +23,10 @@ itself, so the door stays open after the next unlock.
 
 Turning it on sends no Unlock.
 
+The switch is a configuration entity, so turning on a whole room or area leaves
+it alone and voice assistants do not get it by default. Expose it only to people
+who may leave the door open.
+
 ## Where values come from
 
 Each change is sent once. The new value appears only after the lock reports it

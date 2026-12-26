@@ -5,9 +5,11 @@ import struct
 
 import pytest
 from homeassistant.components.tuya.const import TUYA_HA_SIGNAL_UPDATE_ENTITY
+from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
 
 from custom_components.tuya_ble_lock import DOMAIN
 from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
@@ -202,4 +204,17 @@ def test_removing_the_keys_removes_the_controls(tmp_path):
             await h.hass.async_block_till_done()
             assert h.hass.states.get(passage).state == 'unavailable'
             assert h.lock.commands == []
+    asyncio.run(run())
+
+
+def test_turning_on_an_area_never_opens_a_door(tmp_path):
+    async def run():
+        async with home(tmp_path) as h:
+            registry, passage = er.async_get(h.hass), entity(h, 'switch', 'passage_mode')
+            assert registry.async_get(passage).entity_category is EntityCategory.CONFIG
+            area = ar.async_get(h.hass).async_create('Office')
+            dr.async_get(h.hass).async_update_device(registry.async_get(passage).device_id, area_id=area.id)
+            selected = async_extract_referenced_entity_ids(h.hass, TargetSelection({'area_id': area.id}))
+            assert passage not in selected.referenced | selected.indirectly_referenced
+            assert selected.indirectly_referenced  # The lock itself is still found.
     asyncio.run(run())
