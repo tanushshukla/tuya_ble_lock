@@ -1,6 +1,6 @@
 # B208APRO Bluetooth compatibility review
 
-The B208APRO uses the [monitor-only profile](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json). It permits battery and motor reports after authentication. The motor reading describes the outside handle at the report time. It cannot establish current door position.
+The B208APRO uses the [monitor-only profile](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json). It permits battery and motor reports after authentication. [Lock and Unlock](lock-authorization.md) were added in 0.4.0b7, after this review. The motor reading describes the outside handle at the report time. It cannot establish current door position.
 
 ## Reference implementations
 
@@ -21,4 +21,4 @@ Keep the Smart Life binding and the existing Home Assistant entry. Installing mu
 
 The linked projects publish MIT licenses at the reviewed revisions. This review uses their design ideas and links to their sources; it imports no third-party source files. Any future redistribution of their code must retain the applicable copyright and permission notices.
 
-Before enabling local monitoring on hardware, verify supported account authorization, an authenticated session, and a dated report on a single registered device. Physical controls and credential changes require separate model-specific evidence and owner approval. See [monitoring and rollback](b208apro-support.md).
+Before enabling local monitoring on hardware, verify supported account authorization, an authenticated session, and a dated report on a single registered device. Credential changes require separate model-specific evidence and owner approval. See [monitoring and rollback](b208apro-support.md).

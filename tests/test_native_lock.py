@@ -14,9 +14,8 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components import tuya_ble_lock as hub
 from custom_components.tuya_ble_lock.capabilities import Capabilities
-from custom_components.tuya_ble_lock.observations import Evidence, Observation
-from test_dispatch import MAC, Route, confirmed, synthetic_routes
-from custom_components.tuya_ble_lock.lock import B208Lock
+from custom_components.tuya_ble_lock.observations import Observation
+from test_dispatch import MAC, Route
 
 DOMAIN = hub.DOMAIN
 
@@ -67,39 +66,36 @@ def lock_id(hass):
 
 
 @pytest.mark.parametrize('product', ['0w6ulw3t', 'wzgi63aj'], ids=['B208APRO', 'H01'])
-def test_unattended_service(tmp_path, synthetic_routes, product):
+def test_entity_requires_imported_keys(tmp_path, product):
     async def run():
-        async with installation(tmp_path, grants=['lock'], product=product) as (hass, entry, ble, cloud):
+        async with installation(tmp_path, grants=[], product=product) as (hass, entry, ble, cloud):
             c = entry.runtime_data.coordinators[MAC]
-            assert c.profile['product_id'] == product and c.profile['monitor_only']
-            assert lock_id(hass) is None
-            ble.grants.add('unlock')
+            entity_id = lock_id(hass)
+            assert hass.states.get(entity_id).state == 'unknown'
+            ble.can_persist = False
             c.async_update_listeners()
             await hass.async_block_till_done()
-            assert lock_id(hass) is None
-            entity = B208Lock(c, entry)
-            for service in (entity.async_lock, entity.async_unlock, c.async_lock, c.async_unlock):
-                with pytest.raises(HomeAssistantError, match='rejected'):
-                    await service()
+            assert hass.states.get(entity_id).state == 'unavailable'
+            with pytest.raises(HomeAssistantError, match='missing'):
+                await c.async_lock()
             assert ble.calls == cloud.calls == 0
-            assert await hass.config_entries.async_reload(entry.entry_id)
-            assert lock_id(hass) is None
     asyncio.run(run())
 
 
-def test_stale_after_acceptance(tmp_path, synthetic_routes):
+def test_newest_motor_report_wins(tmp_path):
     async def run():
         async with installation(tmp_path) as (hass, entry, ble, cloud):
             c = entry.runtime_data.coordinators[MAC]
-            entity = B208Lock(c, entry)
-            c.evidence = Evidence(MAC, timedelta(seconds=10))
-            stamp = datetime.now(UTC) - timedelta(seconds=11)
-            c.evidence.accept(Observation(MAC, 'ble', 'mechanism', True, stamp, stamp))
-            assert await confirmed(c, 'unlock') == 'accepted'
-            assert entity.is_locked is None
+            assert c.locked is None
             now = datetime.now(UTC)
-            c.evidence.accept(Observation(MAC, 'ble', 'mechanism', False, stamp, now))
-            assert entity.is_locked is None
+            c._process_dp_reports([{'id': 47, 'raw': b'\x01'}])
+            assert c.locked is False
+            c.evidence.accept(Observation(MAC, 'developer', 'motor_report', 0, now - timedelta(minutes=5), now))
+            assert c.locked is False
+            later = datetime.now(UTC) + timedelta(seconds=1)
+            c.evidence.accept(Observation(MAC, 'developer', 'motor_report', 0, later, later))
+            assert c.locked is True
+            await hass.async_block_till_done()
     asyncio.run(run())
 
 
@@ -107,14 +103,9 @@ def test_stale_after_acceptance(tmp_path, synthetic_routes):
 def test_credential_services_do_not_mutate_store(tmp_path, product):
     async def run():
         async with installation(tmp_path, grants=[], product=product) as (hass, entry, ble, cloud):
-            assert lock_id(hass) is None
             ble._capabilities = Capabilities(binding_matches=True, _ble_read=True)
             c = entry.runtime_data.coordinators[MAC]
             assert c.profile['product_id'] == product and c.profile['monitor_only']
-            for action in (c.async_lock, c.async_unlock):
-                with pytest.raises(HomeAssistantError, match='rejected'):
-                    await action()
-            assert lock_id(hass) is None
             for service in ('add_pin', 'add_card', 'add_fingerprint', 'delete_credential',
                             'create_temp_password', 'list_credentials'):
                 data = {'device_id': MAC}

@@ -1,6 +1,6 @@
 """Private, read-only projections of the hub and local household edits."""
 
-from datetime import UTC, datetime
+from datetime import datetime
 import re
 from unicodedata import normalize
 
@@ -127,15 +127,16 @@ class Management:
                 readings[key] = None if not report else dict(
                     value=report.value, source=report.source, received_at=report.received_at.isoformat(),
                     observed_at=report.observed_at.isoformat() if report.observed_at else None)
-            actions = {key: dict(supported=False, reason='No verified authorization for this action')
-                       for key in ('lock', 'unlock', 'enroll', 'revoke', 'read_credentials')}
+            actions = {key: dict(supported=False, reason='Use Smart Life for fingerprints and PINs')
+                       for key in ('enroll', 'revoke', 'read_credentials')}
+            actions.update({key: dict(supported=False, reason='Import the Bluetooth keys in the integration options')
+                            for key in ('lock', 'unlock')})
             actions['refresh'] = dict(supported=True, reason=None)
             coverage = state.get('cloud_coverage') if reports else None
             stage = state.get('failure_stage')
-            now = datetime.now(UTC)
             outcome = state.get('command_outcome')
             locks.append(dict(target=target, name=_display_name(coordinator, model), model=model,
-                              handle=coordinator.evidence.value('handle', now),
+                              handle=None if coordinator.locked is None else not coordinator.locked,
                               door=None,  # No verified door-position mapping on either model.
                               outcome=outcome if outcome in ('accepted', 'rejected', 'uncertain') else None,
                               available=state.get('ble_transport') == 'authenticated',

@@ -1,65 +1,57 @@
-# Lock operation authorization — 2026-12-26
+# Lock and Unlock for B208APRO and H01
 
-Both products remain monitor-only. All seven operations below are outstanding
-on both `ble` and `tuya`, including credential listing. Passive BLE reports
-continue under the existing session checks.
+Since 0.4.0b7 both products support Lock and Unlock over the authenticated
+Bluetooth Security V2 session. There is no cloud control route. Fingerprint
+and PIN changes remain disabled; use Smart Life.
 
-## Evidence and platform limits
+## Commands
 
-Separate checks of Tuya's `GET /v1.0/devices/{device_id}/specifications` and
-`GET /v2.0/cloud/thing/{device_id}/model` for each registered model confirmed
-the following fields independently for [B208APRO (`0w6ulw3t`)](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json)
-and [H01 (`wzgi63aj`)](../custom_components/tuya_ble_lock/device_profiles/wzgi63aj.json).
+The registered [B208APRO (`0w6ulw3t`)](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json)
+and [H01 (`wzgi63aj`)](../custom_components/tuya_ble_lock/device_profiles/wzgi63aj.json)
+models use the same data points from Tuya's
+[Data Point Reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua).
 
-| DP | Field | Type | Schema access |
+| Action | DP | Payload | Accepted when |
 | --- | --- | --- | --- |
-| 46 | `manual_lock` | Boolean | read/write |
-| 71 | `ble_unlock_check` | Raw | read/write |
-| 19 | `unlock_ble` | Integer | read-only |
-| 47 | `lock_motor_state` | Boolean | read-only |
-| 1 | `unlock_method_create` | Raw | read/write |
-| 2 | `unlock_method_delete` | Raw | read/write |
-| 3 | `unlock_method_modify` | Raw | read/write |
+| Lock | 46 `manual_lock` | Boolean, fixed `1` | The lock acknowledges the command |
+| Unlock | 71 `ble_unlock_check` | Phone number, lock number, code, action, time | The reply matches the request and reports result `0` |
 
-Schema access describes the fields. Neither product has a confirmed Linux
-BLE grant or independent Tuya API authorization for these operations. The
-fields do not establish an Unlock exchange, motor polarity, physical state,
-or credential payloads and inventory semantics. Both monitors still map DP8
-and DP47. H01 DP40 remains unmapped.
+DP47 `lock_motor_state` reports the mechanism: `1` unlocked, `0` locked. The
+lock entity follows the newest report. It cannot show whether the door is
+closed.
 
-- Tuya's [Data Point Reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
-  describes generic device protocol concepts including hardware IDs, validity
-  periods and enrollment progress. It cannot establish a product's implementation.
-- [Bluetooth Smart Lock](https://developer.tuya.com/en/docs/app-development/bluetoothlock?id=Ka6o1i4rkvfhc)
-  describes the Android Smart App SDK, including synchronization, Bluetooth
-  connection and result callbacks. Android app access does not confer a Home
-  Assistant authorization on Linux or an independent cloud permission.
+## Unlock code
 
-## B208APRO and H01 manual Lock (offline Bluetooth contract only)
+The lock accepts DP71 only with the lock number and 8-character code issued to
+the phone when it was paired. Smart Life relays each unlock reply to Tuya, so
+Home Assistant reads both values from the last successful unlock in your own
+Tuya Developer project ([`control.py`](../custom_components/tuya_ble_lock/control.py)).
 
-Tuya's [Manual locking DP definition](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
-specifies DP46 Boolean, fixed `1` for Lock. The DP46 Boolean response means
-`0` failure or `1` success. Sending `0` is not a documented Unlock command.
-The [Android SDK](https://developer.tuya.com/en/docs/app-development/bluetoothlock?id=Ka6o1i4rkvfhc)
-lists `bleManualLock` separately from `bleUnlock(lockUserId)`. App support
-grants Home Assistant no access.
+- Set up Developer monitoring, then unlock each door once in Smart Life.
+- The values are kept in `.storage/tuya_ble_lock.control.<entry_id>`, so Unlock
+  keeps working without internet. Anyone with this file and the Bluetooth keys
+  could open the door. Protect backups and never post storage files.
+- Pairing a lock again changes the code. If the lock refuses the stored code,
+  Home Assistant reads the current one and tries once more.
 
-The [offline adapter](../custom_components/tuya_ble_lock/manual_lock.py) models
-one exchange with decoded booleans. Before selecting either route, the dispatcher
-requires the BLE session product to match the profile. A missing or mismatched
-product blocks cloud fallback. Authorization checks the binding against that
-profile. The adapter checks its eligible product against the session before
-and after the exchange. A future transport must independently
-correlate a fresh response to that exact request and preserve all candidates,
-including duplicates. Request identity is local to the test exchange. No wire
-correlation mechanism has been verified. A DP presence check, cached value,
-unsolicited report, ambiguous or malformed reply, or loss of session continuity
-leaves the outcome uncertain. There is no retry. A successful response means
-accepted; physical lock state remains unconfirmed.
+## Sending rules
 
-Production has no binding, verifier or transport for this contract. Product
-firmware behavior, authorized Linux access, response attribution and independent
-state verification remain outstanding. Human confirmation is still required.
+- One request runs at a time per lock. It waits up to 20 seconds for its turn
+  and tries up to three connections in 45 seconds before giving up.
+- A command is sent once. If no clear answer arrives within 10 seconds the
+  outcome is uncertain and nothing is resent. Check the door.
+- The only second attempt is Unlock after an explicit refusal of the code.
+- The lock entity uses Home Assistant's normal entity permissions. Lock manager
+  asks for confirmation before Unlock.
+- If a command fails, close Smart Life: a lock accepts one Bluetooth
+  connection at a time.
+
+## Tested
+
+Offline tests run Home Assistant services against a simulated lock that checks
+the encrypted payloads. On hardware, one B208APRO accepted Lock while already
+locked, and the owner confirmed that Unlock works. All four registered locks
+(two of each model) authenticated. Not every action has been tried on each lock.
 
 ## Manual Tuya availability check
 
@@ -82,35 +74,23 @@ list. None of these proves reachability, physical state, credential presence
 or absence, or permission to operate the lock. Existing fingerprints need no
 re-enrollment. Bluetooth monitoring cannot establish cloud access or verify
 credential slots. Tuya's [remote operation documentation](https://developer.tuya.com/en/docs/cloud/doorlock-api-remoteopen?id=Kbe2nm6j9hcsj)
-limits remote locking to all-in-one Wi-Fi locks. Neither Bluetooth model has
-a confirmed Lock route.
+limits remote locking to all-in-one Wi-Fi locks. Lock and Unlock
+for both models use Bluetooth, not this API.
 
-## Required evidence for each product and route
+## Credential operations still disabled
 
-Each row requires vendor documentation for the exact operation on that
-product and platform, plus a current vendor grant scoped to the account,
-registration, action and route. The table describes requirements; vendor
-scope names and grant formats remain unconfirmed.
+Listing, adding and removing fingerprints or PINs needs vendor documentation for
+the exact operation plus the confirmation below. Until then
+[`dispatch.py`](../custom_components/tuya_ble_lock/dispatch.py) resolves no grant
+for them.
 
 | Action | Missing permission and contract | Required confirmation |
 | --- | --- | --- |
-| `lock` | Explicit lock direction | Fresh authoritative locked-state evidence and supervised outside-handle validation |
-| `unlock` | Explicit unlock direction | Fresh authoritative unlocked-state evidence and supervised outside-handle validation |
 | `list_credentials` | Read inventory by type and device slot | Fresh complete authoritative inventory for this registration |
 | `enroll_fingerprint` | Add fingerprint with device-guided enrollment | Final result and fresh readback of assigned fingerprint slot and member link |
 | `remove_fingerprint` | Delete a verified fingerprint slot | Fresh complete readback confirming removal of that fingerprint |
 | `enroll_pin` | Add PIN through a safe vendor input path | Final result and fresh readback of PIN slot and member link without PIN value |
 | `remove_pin` | Delete a verified PIN slot | Fresh complete readback confirming removal of that PIN credential |
 
-`allowed(product, action, route, binding)` requires a server-resolved
-`product_id` and `grant`. Its verifier registry is empty. A future verifier
-must independently match the live account and registration, validate grant
-authenticity, scope, expiry and revocation, and reject stale or ambiguous
-targets. Recheck immediately before dispatch alongside admin permission and
-explicit confirmation for physical changes. Never infer access from a session,
-schema or caller-provided flags. Never reuse another model's commands.
-
-Acceptance alone leaves state unconfirmed. A motor observation cannot establish
-door closure. After handoff, lost confirmation means uncertain outcome; do not
-resend or switch routes. Use Smart Life for enrollment while verification is
-pending. Keep PINs and biometric material out of Home Assistant storage and logs.
+Existing fingerprints need no re-enrollment. Keep PINs and biometric material
+out of Home Assistant storage and logs.

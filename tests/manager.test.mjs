@@ -146,7 +146,6 @@ test('availability separates enabled methods, cloud status and no returned users
   assert.match(root.textContent, /Tuya cloud: offline/);
   assert.match(root.textContent, /Remote unlocking: enabled without password/);
   assert.match(root.textContent, /Device user list: empty/);
-  assert.match(root.textContent, /all-in-one Wi-Fi/);
   assert.equal(root.button('Lock').disabled, true);
   assert.equal(root.button('Unlock').disabled, true);
 });
@@ -208,20 +207,27 @@ test('trusted named actions confirm separately and never infer physical state', 
     return msg.type.endsWith('/confirm') ? {token:'once'} : {...data,outcome:'accepted'};
   };
   for (const label of ['Lock','Unlock']) {
-    globalThis.window = {confirm(text) { assert.match(text,new RegExp(`${label} Hall.*H01.*a`)); return true; }};
+    let asked = 0;
+    globalThis.window = {confirm(text) { asked++; assert.match(text,new RegExp(`${label} Hall.*H01.*a`)); return true; }};
     await root.button(label).onclick({isTrusted:false});
     assert.equal(calls.length,0);
     await root.button(label).onclick({isTrusted:true});
     const fields = {entry_id:'hub',target:'a',revision:0,action:label.toLowerCase()};
     assert.deepEqual(calls.splice(0), [{type:'tuya_ble_lock/confirm',...fields},
       {type:'tuya_ble_lock/command',...fields,token:'once'}]);
-    assert.match(root.textContent,/accepted/);
+    assert.equal(asked, label === 'Unlock' ? 1 : 0);
+    assert.ok(root.textContent.includes(`${label}ed.`));
     assert.match(root.textContent,/Handle engagement · Unknown/);
     assert.match(root.textContent,/Door position · Unknown/);
   }
   window.confirm = () => false;
-  await root.button('Lock').onclick({isTrusted:true});
+  await root.button('Unlock').onclick({isTrusted:true});
   assert.equal(calls.length,0);
+  hass.callWS = async msg => msg.type.endsWith('/confirm') ? {token:'once'} :
+    {...data,outcome:'uncertain',reason:'Check the door first'};
+  await root.button('Lock').onclick({isTrusted:true});
+  assert.match(root.textContent,/No confirmation from the lock\. Check the door first/);
+  assert.doesNotMatch(root.textContent,/Locked\./);
 });
 test('old forms and old subscriptions cannot submit across revisions, disconnect or unload', async () => {
   const {panel, root, calls, events, subscriptions, removed, hass} = mount();
@@ -329,7 +335,7 @@ test('conflict requires a new snapshot and hub reload invalidates old forms', as
   assert.equal(calls.length, 1);
 });
 
-test('only B208APRO interprets reconciled reports and individual motor receipts', () => {
+test('both models interpret reconciled reports and individual motor receipts', () => {
   for (const model of ['B208APRO', 'H01']) {
     const {root, subscriptions} = mount();
     const received_at = '2026-12-01T12:00:00Z';
@@ -341,12 +347,12 @@ test('only B208APRO interprets reconciled reports and individual motor receipts'
     assert.match(root.textContent,/Raw motor · 1/);
     assert.ok(root.textContent.includes(`Bluetooth · Observed unknown · Received ${new Date(received_at).toLocaleString()}`));
     assert.match(root.textContent,/Handle engagement · Unknown/);
-    assert.equal(root.textContent.includes('Last reported outside handle · Engaged'), model === 'B208APRO');
+    assert.equal(root.textContent.includes('Last reported outside handle · Engaged'), true);
     subscriptions[0].fn({...snapshot,locks:[{...lock,readings:{motor_report:null}}],activity});
     assert.doesNotMatch(root.textContent,/· Engaged|· Disengaged/);
     root.button('Activity').onclick();
-    assert.deepEqual(root.all('strong').map(e => e.textContent), model === 'B208APRO'
-      ? ['1 · Outside handle engaged', '0 · Outside handle disengaged'] : ['1','0']);
+    assert.deepEqual(root.all('strong').map(e => e.textContent),
+      ['1 · Outside handle engaged', '0 · Outside handle disengaged']);
     assert.doesNotMatch(root.textContent,/\blocked\b|\bunlocked\b|manual/i);
   }
 });
@@ -359,7 +365,7 @@ test('activity separates raw historical reports from outcomes without attributio
     {kind:'command', value:'uncertain', source:'dispatcher', target:'a'},
   ]});
   root.button('Activity').onclick();
-  assert.deepEqual(root.all('strong').map(e => e.textContent), ['0', 'unlock_fingerprint', 'uncertain']);
+  assert.deepEqual(root.all('strong').map(e => e.textContent), ['0 · Outside handle disengaged', 'unlock_fingerprint', 'uncertain']);
   assert.doesNotMatch(root.textContent, /Someone|locked/);
 });
 

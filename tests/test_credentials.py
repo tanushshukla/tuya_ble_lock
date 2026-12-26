@@ -72,7 +72,6 @@ async def prepare(hass, entry, monkeypatch):
     binding = dict(product_id=product, registration=manager.data.device_store.registration(c.mac),
                    account_stamp='original', grant=True)
     monkeypatch.setattr(dispatch, '_binding', lambda _: binding.copy())
-    monkeypatch.setattr(management_ws, '_human_origin', lambda _: True)
     monkeypatch.setattr(management_ws, '_permitted_entity', lambda *_: 'lock.fixture')
     request(hass, entry, conn, 'credential_confirm', **fields)
     assert not conn.sent[-1]['success']

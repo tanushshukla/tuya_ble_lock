@@ -169,8 +169,7 @@ function deviceActions(card, lock, actions, command) {
   }
   card.append(row, el('small', [...reasons].join(' · ')));
 }
-function reportedHandle(lock, value) {
-  if (lock.model !== 'B208APRO') return null;
+function reportedHandle(value) {
   return value === 1 ? 'Engaged' : value === 0 ? 'Disengaged' : null;
 }
 
@@ -184,12 +183,17 @@ function activity(card, lock, data) {
       let value = row.value;
       if (kind === 'motor') {
         if (row.source === 'developer') value = value === 'locked' ? 0 : value === 'unlocked' ? 1 : 'unknown';
-        const indication = reportedHandle(lock, value);
+        const indication = reportedHandle(value);
         if (indication) value = `${value} · Outside handle ${indication.toLowerCase()}`;
       }
       card.append(group('', el('strong', String(value)), provenance(row)));
     }
   }
+}
+function commandText(action, result) {
+  if (result.outcome === 'accepted') return action === 'lock' ? 'Locked.' : 'Unlocked.';
+  const failure = result.outcome === 'uncertain' ? 'No confirmation from the lock.' : 'The command did not go through.';
+  return `${failure} ${result.reason ?? 'Check the door before trying again.'}`;
 }
 function availabilityText(result) {
   const errors = {not_checked:'not checked', plan:'unsupported by subscription', malformed:'invalid response',
@@ -205,7 +209,7 @@ function availabilityText(result) {
 
 function locks(section, page, data, refresh, controls, command, check, availability) {
   section.append(el('p', {
-    Locks:'Last reports only. Motor values do not establish door position or current security. Refresh requests a Bluetooth reading; a new report is not guaranteed.',
+    Locks:'Lock and Unlock work over Bluetooth and can take a few seconds to connect. Close Smart Life first: the lock talks to one device at a time. The state shown is the last motor report, not whether the door is closed.',
     Credentials:'Use Smart Life for enrollment and revocation. Device slots and access cannot be verified here. Local links describe intent only.',
     Activity:'Uploads may be delayed or incomplete. Reports can repeat and do not establish transitions, identity or current state. Command acceptance does not prove a physical change.',
     Settings:'Register locks and configure keys in the integration. Persistent listening is optional and defaults off. Use the existing device switch; listening can delay Smart Life and use more battery.',
@@ -228,7 +232,7 @@ function locks(section, page, data, refresh, controls, command, check, availabil
         update.setAttribute('aria-label', `Refresh · ${lockLabel(data, lock)}`);
         controls.set(`refresh:${lock.target}`, update);
         const motor = reading('Raw motor', lock.readings.motor_report);
-        const indication = reportedHandle(lock, lock.readings.motor_report?.value);
+        const indication = reportedHandle(lock.readings.motor_report?.value);
         if (indication) motor.append(el('h4', `Last reported outside handle · ${indication}`));
         card.append(reading('Battery', lock.readings.battery_percent, '%'), motor, update);
         if (!lock.actions.refresh?.supported) card.append(el('small', lock.actions.refresh?.reason ?? 'Refresh unavailable'));
@@ -238,7 +242,7 @@ function locks(section, page, data, refresh, controls, command, check, availabil
         deviceActions(card, lock, {lock:'Lock', unlock:'Unlock'}, command);
       } else {
         card.append(el('p', `Developer history coverage: ${lock.coverage}`),
-          el('p', `Monitoring only · ${lock.actions.lock?.reason ?? 'Device controls unavailable'}`));
+          el('p', lock.actions.lock?.supported ? 'Lock and Unlock available' : lock.actions.lock?.reason ?? 'Device controls unavailable'));
       }
     } else if (page === 'Credentials') {
       card.append(el('h4', 'Device verification pending'),
@@ -253,7 +257,6 @@ function locks(section, page, data, refresh, controls, command, check, availabil
     } else activity(card, lock, data);
     if (page === 'Locks' || page === 'Credentials') {
       card.append(el('p', 'Bluetooth reports cannot verify cloud permissions or credential slots. Existing fingerprints need no re-enrollment.'));
-      card.append(el('p', 'Tuya limits remote locking to all-in-one Wi-Fi locks. These Bluetooth models have no confirmed Lock route.'));
       const eligible = lock.can_check_availability === true && !!lock.monitor_generation;
       const inspect = button('Check Tuya availability', eligible && check ? () => check(lock) : null);
       inspect.setAttribute('aria-label', `Check Tuya availability · ${lockLabel(data, lock)}`);
@@ -263,7 +266,7 @@ function locks(section, page, data, refresh, controls, command, check, availabil
       else {
         const last = availability.get(lock.target);
         if (last?.text) card.append(el('p', `Last check (historical): ${last.text}`, 'notice'));
-        card.append(el('p', 'An enabled method does not guarantee reachability. These results do not authorize control, establish lock state or verify whether credentials exist.'));
+        card.append(el('p', 'An enabled method does not guarantee reachability. These results do not establish lock state or verify whether credentials exist.'));
       }
     }
     grid.append(card);
@@ -408,7 +411,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
       if (result.revision > this.data.revision ||
           (this.data === before && result.revision === before.revision)) this.acceptSnapshot(result);
       this.busy = false;
-      this.render(op === 'command' ? `Command outcome: ${result.outcome}. Verify the lock before acting again.` :
+      this.render(op === 'command' ? commandText(fields.action, result) :
         op === 'edit' ? 'Directory saved.' : 'Refresh requested. Check the receipt time.');
     } catch {
       if (epoch === this.epoch) this.subscribe('Request could not be confirmed. Review the latest data before trying again.');
@@ -469,7 +472,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
         this.send(view, 'edit', {revision:view.revision, change}, warning)));
     } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls,
       !this.busy && data.editable && ((lock, action, label) => this.send(view, 'command',
-        {target:lock.target, action, revision:view.revision}, `${label} ${lockLabel(data, lock)}?`)),
+        {target:lock.target, action, revision:view.revision}, action === 'unlock' && `${label} ${lockLabel(data, lock)}?`)),
       !this.busy && (({target, monitor_generation}) => this.send(view, 'availability', {target, monitor_generation})), this.availability);
     this.content.replaceChildren(section);
     if (focused) {

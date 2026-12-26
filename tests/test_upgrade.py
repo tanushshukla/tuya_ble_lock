@@ -261,7 +261,7 @@ def test_beta_upgrade_preserves_entities(tmp_path):
         async with installation(tmp_path) as (hass, entry, _, writes):
             before_ids = original_ids(hass)
             rows = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-            assert len(rows) == 16
+            assert len(rows) == 17
             for key in ('ble_motor_report', 'ble_motor_received', 'ble_battery_percent', 'ble_battery_received'):
                 row, = [r for r in rows if r.unique_id == f'{MAC}_{key}']
                 assert row.translation_key == key and row.entity_category == 'diagnostic'
@@ -300,10 +300,10 @@ def test_monitor_entity_downgrade_and_return(tmp_path):
                   patch.object(switch, 'async_setup_entry', AsyncMock())):
                 assert await hass.config_entries.async_reload(entry.entry_id)
                 assert sum(state is not None and not state.attributes.get('restored')
-                           for state in map(hass.states.get, ids.values())) == 11
+                           for state in map(hass.states.get, ids.values())) == 12
             assert await hass.config_entries.async_reload(entry.entry_id)
             rows = er.async_entries_for_config_entry(registry, entry.entry_id)
-            assert len(rows) == 16 and ids == {r.unique_id: r.entity_id for r in rows}
+            assert len(rows) == 17 and ids == {r.unique_id: r.entity_id for r in rows}
             assert not writes
     asyncio.run(run())
 
@@ -366,7 +366,7 @@ def test_enabled_upgrade_reload(tmp_path):
             ids = {row.unique_id: row.id for row in
                    er.async_entries_for_config_entry(registry, s.entry.entry_id)}
             assert f'{MAC}_cloud_refresh' in ids
-            assert len(ids) == 25
+            assert len(ids) == 26
             assert f'{MAC}_last_reported_lock_state' in ids and f'{MAC}_motor_report_recency' in ids
             await s.monitors[0].async_refresh()
             assert len(s.api.calls) == 3
@@ -416,7 +416,7 @@ def test_reload_does_not_dispatch(tmp_path):
 
 @pytest.mark.parametrize('record', [BETA, dict(BETA, tuya_entry_id='missing', address=MAC,
                                               category='jtmspro', device_id='offline')])
-def test_unverified_routes_stay_disabled(tmp_path, record):
+def test_controls_need_imported_keys(tmp_path, record):
     async def run():
         async with installation(tmp_path, record) as (hass, entry, _, writes):
             data = entry.runtime_data
@@ -426,12 +426,12 @@ def test_unverified_routes_stay_disabled(tmp_path, record):
                 assert not data.sharing
             coordinator = data.coordinators[MAC]
             for request in (coordinator.async_lock, coordinator.async_unlock):
-                with pytest.raises(HomeAssistantError, match='rejected'):
+                with pytest.raises(HomeAssistantError, match='missing'):
                     await request()
             entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
             unverified_controls = [e for e in entities if e.domain != 'sensor'
                                    and (e.domain, e.unique_id) not in {
-                                       ('button', f'{MAC}_refresh'), ('switch', f'{MAC}_ble_persistent_connection')}]
+                                       ('button', f'{MAC}_refresh'), ('lock', f'{MAC}_lock'), ('switch', f'{MAC}_ble_persistent_connection')}]
             assert not unverified_controls
             assert writes == []
     asyncio.run(run())

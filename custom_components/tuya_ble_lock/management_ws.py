@@ -17,11 +17,6 @@ from .const import DOMAIN
 from .credentials import CredentialChanges
 
 
-def _human_origin(connection) -> bool:
-    # HA websocket authentication and client flags cannot prove user presence.
-    return False
-
-
 def _permitted_entity(hass, connection, manager, coordinator):
     registry = er.async_get(hass)
     entity_id = registry.async_get_entity_id('lock', DOMAIN, f'{coordinator.mac}_lock')
@@ -33,15 +28,12 @@ def _permitted_entity(hass, connection, manager, coordinator):
     return None
 
 
-def _scope(hass, connection, manager, coordinator, binding):
-    if not binding or _human_origin(connection) is not True:
-        return None
-    account = binding.get('account_stamp')
+def _scope(hass, connection, manager, coordinator):
     registration = manager.data.device_store.registration(coordinator.mac)
     entity = _permitted_entity(hass, connection, manager, coordinator)
-    if not account or not registration or binding.get('registration') != registration or not entity:
+    if not registration or not entity:
         return None
-    return connection.refresh_token_id, account, registration, entity
+    return connection.refresh_token_id, registration, entity
 
 
 def _snapshot(hass, connection, manager):
@@ -53,7 +45,7 @@ def _snapshot(hass, connection, manager):
         lock['can_check_availability'] = bool(marker)
         lock['monitor_generation'] = marker
         dispatcher = coordinator.dispatcher
-        if data['editable'] and _scope(hass, connection, manager, coordinator, dispatcher.binding()):
+        if data['editable'] and _scope(hass, connection, manager, coordinator):
             for action in ('lock', 'unlock'):
                 if dispatcher.eligible(action):
                     lock['actions'][action] = dict(supported=True, reason=None)
@@ -73,24 +65,32 @@ async def _control(hass, connection, manager, msg, authorize):
     coordinator = manager.resolve(target)
     dispatcher = coordinator.dispatcher
 
-    def current(binding):
+    def current():
         authorize()
         if (manager.resolve(target) is not coordinator or not manager.directory.editable
                 or manager.directory.snapshot()['revision'] != revision):
             raise ValueError
-        scope = _scope(hass, connection, manager, coordinator, binding)
+        scope = _scope(hass, connection, manager, coordinator)
         if not scope:
             raise PermissionError
         return scope
 
+    def credential_scope(binding):
+        """Fingerprint and PIN changes also need a vendor grant, which nothing supplies yet."""
+        scope = current()
+        if not binding or not binding.get('account_stamp') or binding.get('registration') != scope[1]:
+            raise PermissionError
+        return *scope, binding['account_stamp']
+
     changes = None
     if assignment_id is not None:
-        changes = CredentialChanges(coordinator, manager.directory, revision, current, connection.user.id, pending)
+        changes = CredentialChanges(coordinator, manager.directory, revision, credential_scope,
+                                    connection.user.id, pending)
     if 'token' not in msg:
         if changes:
             scope = changes.resolve(target, assignment_id, action)
         else:
-            scope = current(dispatcher.binding())
+            scope = current()
             if not dispatcher.eligible(action):
                 raise ValueError
         session = Confirmations()
@@ -101,12 +101,13 @@ async def _control(hass, connection, manager, msg, authorize):
     if changes:
         outcome = await changes.async_change(target, assignment_id, action, msg['token'])
     else:
-        scope = current(dispatcher.binding())
+        scope = current()
         if scope != pending[1]:
             raise ValueError
-        outcome = await dispatcher.async_request(action, authorize=lambda binding: current(binding) == scope)
+        outcome = await dispatcher.async_request(action, authorize=lambda: current() == scope)
     authorize()
-    return dict(_snapshot(hass, connection, manager), outcome=outcome)
+    return dict(_snapshot(hass, connection, manager), outcome=outcome,
+                reason=None if changes else dispatcher.reason)
 
 
 def _current(hass, connection, msg, expected=None):

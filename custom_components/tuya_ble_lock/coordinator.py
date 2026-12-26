@@ -121,6 +121,32 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def profile(self) -> dict:
         return self._profile
 
+    @property
+    def device_id(self) -> str | None:
+        """The key import verified this ID. Older registrations do not store it."""
+        row = self._entry.data.get('ble_bindings', {}).get(self._mac)
+        return row.get('device_id') if isinstance(row, dict) else None
+
+    @property
+    def control_keys(self):
+        return self._entry.runtime_data.control
+
+    @property
+    def control_key(self):
+        return self.control_keys.get(self._mac, self.device_id)
+
+    async def async_refresh_control_key(self) -> bool:
+        return await self.control_keys.async_refresh(self._mac, self.device_id)
+
+    @property
+    def locked(self) -> bool | None:
+        """Motor position from the newest report. Says nothing about the door itself."""
+        value, seen = self.state['ble_motor_report'], self.state['ble_motor_received']
+        cloud = self.evidence.report('motor_report')
+        if cloud and cloud.source == 'developer' and (seen is None or cloud.observed_at > seen):
+            value = cloud.value
+        return None if value is None else value == 0
+
     @callback
     def on_tuya_report(self, report: dict) -> None:
         """Ignore dispatcher arguments and cached data: no validated report format."""
@@ -579,10 +605,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     async def _async_request_control(self, action: str) -> None:
         outcome = await self.dispatcher.async_request(action)
-        if outcome == 'uncertain':
-            raise HomeAssistantError('Command outcome uncertain; verify the lock before acting again')
         if outcome != 'accepted':
-            raise HomeAssistantError('Command rejected; check lock availability and permissions')
+            raise HomeAssistantError(self.dispatcher.reason or 'The lock did not accept the command')
 
     async def async_lock(self) -> None:
         if self._monitor:

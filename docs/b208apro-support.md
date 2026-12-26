@@ -304,8 +304,8 @@ callbacks from an earlier connection are ignored.
 
 Offline simulations verify these checks against the beta framing only.
 `authenticated` indicates a live acknowledged monitor session. It establishes
-neither a model-specific control permission nor physical lock state.
-`async_control` returns false without transmitting for every action.
+no physical lock state. Classic sessions never send commands. Security V2
+sessions support [Lock and Unlock](lock-authorization.md) since 0.4.0b7.
 
 ## Official Tuya updates
 
@@ -330,7 +330,7 @@ retry and acceptance contract for this lock.
 | Route and operation | Required evidence and values | Acknowledgement and freshness | Decision |
 | --- | --- | --- | --- |
 | BLE read | Owner-provisioned lock, available authenticated session. Beta parser accepts DP 8 as 1 or 4 bytes, 0–100%; DP 47 as one raw byte 0 or 1. | Passive reports only. Session acknowledgement cannot establish mechanism state. No verified reporting interval or state lifetime. | Retain beta battery and raw motor monitoring. Physical state unknown. |
-| BLE lock / unlock | Each direction needs a verified model-specific payload, authenticated device match and authorization. Neither direction has a verified value or permission contract. | No verified command acknowledgement, independent state report or freshness limit. | Both disabled. |
+| BLE lock / unlock | Authenticated Security V2 session. Lock uses DP 46; Unlock uses DP 71 with the code from the owner's Tuya project. | Lock is acknowledged; Unlock returns a result matched to the request. DP 47 reports the mechanism. | Enabled since 0.4.0b7. See [Lock and Unlock](lock-authorization.md). |
 | Tuya read | Loaded selected entry and accessible matching device metadata permit setup lookup. No confirmed B208APRO status semantics or reporting path. | SDK cache and online flag cannot establish observation time or freshness. | Identity lookup only; no state route. |
 | Tuya lock / unlock | Requires current account and device, reachable lock, remote control enabled and permission for each direction. No supported directional operation or values established through HA sharing. | No verified model-specific acceptance result, authoritative readback or freshness limit. | Both disabled, even with a populated function schema. |
 
@@ -353,9 +353,8 @@ active entities in offline tests. The default remains 11.
 
 ### Earlier BLE upgrade exercise
 
-**Hold migration and control releases.** Version `0.3.0b1` is a diagnostic test prerelease.
-Neither BLE nor official Tuya qualifies for lock or unlock. The native lock
-entity remains absent. The refresh button requests monitoring only.
+This exercise covered `0.3.0b1`, a diagnostic prerelease without a native lock
+entity or controls. Both were added in 0.4.0b7.
 
 Separate Home Assistant Core 2026.12.3 processes loaded local Git archives of
 the beta monitoring source (`5c9fdd6`) and candidate (`bb2b89c`) against the

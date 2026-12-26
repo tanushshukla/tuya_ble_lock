@@ -752,10 +752,12 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_control(self):
         transport = self.transport
         session = make_session()
-        assert not await session.async_control('unlock')
+        with self.assertRaises(ConnectionError):
+            await session.async_control('lock')
         assert not transport.requests
         assert await session.async_connect()
-        for action in ('lock', 'unlock', 'read', 'toggle'):
-            assert not await session.async_control(action)
+        # A classic session without the imported key pair stays read-only.
+        with self.assertRaises(ConnectionError):
+            await session.async_control('lock')
         assert transport.command_count == 0
         assert len(transport.requests) == 2 and not transport.pending

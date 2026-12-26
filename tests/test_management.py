@@ -19,7 +19,6 @@ from test_upgrade import BETA, MAC, installation
 
 from custom_components.tuya_ble_lock import DOMAIN, DeviceStore, Directory, DirectoryStore
 from custom_components.tuya_ble_lock.management import Management
-from custom_components.tuya_ble_lock import authorization, dispatch, management_ws
 from test_dispatch import Route
 from custom_components.tuya_ble_lock.management_ws import register
 from custom_components.tuya_ble_lock.observations import Evidence, Observation
@@ -68,7 +67,7 @@ async def test_account_swap(tmp_path, monkeypatch):
     await exercise_command(tmp_path, 'account_swap', monkeypatch)
 
 
-@pytest.mark.parametrize('scenario', ['reload', 'revision', 'permission', 'origin', 'revoked', 'disconnect'])
+@pytest.mark.parametrize('scenario', ['reload', 'revision', 'permission', 'revoked', 'disconnect'])
 @offline
 async def test_confirmed_command(tmp_path, scenario, monkeypatch):
     await exercise_command(tmp_path, scenario, monkeypatch)
@@ -81,19 +80,12 @@ async def exercise_command(tmp_path, scenario, monkeypatch):
         target = manager.snapshot()['locks'][0]['target']
         c = manager.resolve(target)
         route = Route('ble')
-        route.product_id = BETA['product_id']
+        route.can_persist = False
         monkeypatch.setattr(c, '_session', route)
-        binding = dict(product_id=BETA['product_id'], registration=entry.runtime_data.device_store.registration(MAC),
-                       account_stamp='original', grant=True)
-        monkeypatch.setattr(dispatch, '_binding', lambda _: binding.copy())
-        monkeypatch.setattr(authorization, '_VERIFIERS', {(BETA['product_id'], 'lock', 'ble'): lambda b: True})
         fields = dict(target=target, action='lock', revision=0)
         request(hass, entry, conn, 'confirm', **fields)
         assert not conn.sent[-1]['success']
-        origin = Mock(return_value=True)
-        monkeypatch.setattr(management_ws, '_human_origin', origin)
-        request(hass, entry, conn, 'confirm', **fields)
-        assert not conn.sent[-1]['success']  # no permission target
+        route.can_persist = True
         registry = er.async_get(hass)
         entity = registry.async_get_or_create('lock', DOMAIN, f'{MAC}_lock', config_entry=entry)
         hass.states.async_set(entity.entity_id, 'unknown')
@@ -109,15 +101,13 @@ async def exercise_command(tmp_path, scenario, monkeypatch):
         request(hass, entry, other, 'command', token=token, **fields)
         assert not other.sent[-1]['success'] and route.calls == 0
         if scenario == 'account_swap':
-            binding['account_stamp'] = 'replacement'
+            route.can_persist = False
         elif scenario == 'reload':
             assert await hass.config_entries.async_reload(entry.entry_id)
         elif scenario == 'revision':
             await manager.directory.async_apply(0, dict(op='create', name='Jo'))
         elif scenario == 'permission':
             permission.return_value = False
-        elif scenario == 'origin':
-            origin.return_value = False
         elif scenario == 'revoked':
             conn.user.groups = []
         elif scenario == 'disconnect':
@@ -127,7 +117,7 @@ async def exercise_command(tmp_path, scenario, monkeypatch):
             conn.async_handle_close()
             route.release.set()
             await hass.async_block_till_done(wait_background_tasks=True)
-            assert route.calls == 1 and c.state['command_outcome'] == 'uncertain'
+            assert route.calls == 1 and not conn.sent[-1].get('result', {}).get('outcome')
             other.async_handle_close()
             return
         request(hass, entry, conn, 'command', token=token, **fields)
@@ -138,7 +128,10 @@ async def exercise_command(tmp_path, scenario, monkeypatch):
             assert route.calls == 1
         else:
             assert route.calls == 0
-        assert not conn.sent[-1]['success']
+        if scenario == 'account_swap':
+            assert conn.sent[-1]['result']['outcome'] == 'rejected' and conn.sent[-1]['result']['reason']
+        else:
+            assert not conn.sent[-1]['success']
         other.async_handle_close()
         conn.async_handle_close()
 
@@ -503,7 +496,7 @@ async def test_direct_motor_receipts(tmp_path, product):
             snapshot = manager.snapshot()
             lock = snapshot['locks'][0]
             report = lock['readings']['motor_report']
-            assert report['value'] == 0 and lock['handle'] is lock['door'] is None
+            assert report['value'] == 0 and lock['handle'] is False and lock['door'] is None
             assert snapshot['activity'] == [
                 {'target': target, 'kind': 'motor', 'value': value, 'source': 'ble',
                  'observed_at': None, 'received_at': report['received_at']} for value in (1, 0)]
@@ -571,7 +564,7 @@ async def test_durable_registration(tmp_path, change):
         await directory.async_load()
         coordinator = NS(mac=MAC, device_data=devices.devices[MAC], device_name='Test',
                          profile=dict(monitor_only=True, product_id=BETA['product_id']),
-                         state={}, evidence=Evidence(MAC), motor_receipts=[], _stopping=False)
+                         state={}, locked=None, evidence=Evidence(MAC), motor_receipts=[], _stopping=False)
         entry.runtime_data = NS(directory=directory, device_store=devices, coordinators={MAC: coordinator},
                                 cloud_monitors={})
         manager = Management(entry)

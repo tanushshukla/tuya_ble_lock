@@ -3,5 +3,6 @@ __pycache__/
 *.pyo
 .venv/
 *.pcapng
+.env
 device_schema.json
 CLAUDE.md

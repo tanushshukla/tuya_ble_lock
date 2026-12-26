@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from .cloud_monitor import CloudMonitor
+    from .control import ControlKeys
     from .coordinator import TuyaBLELockCoordinator
     from .credential_store import CredentialStore
     from .device_store import DeviceStore
@@ -33,6 +34,7 @@ class TuyaBLELockData:
     cloud_tasks: set[asyncio.Task] = field(default_factory=set)
     directory: Directory | None = None
     management: Management | None = None
+    control: ControlKeys | None = None
 
 
 @dataclass

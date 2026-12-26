@@ -26,6 +26,7 @@ from .const import (
 )
 from .credential_store import CredentialStore
 from .cloud_monitor import build_monitors
+from .control import ControlKeys
 from .device_store import DeviceStore
 from .directory import Directory, DirectoryStore
 from .device_profiles import MONITOR_PRODUCTS, async_load_profile
@@ -288,6 +289,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _register_ble_updates(hass, entry, mac, session, coordinator,
                               profile.get('monitor_only', False), ble_device)
 
+    control = ControlKeys(hass, entry)
+    await control.async_load()
+
     platforms = _platforms_for_devices(profiles)
     runtime_data = TuyaBLELockData(
         device_store=device_store,
@@ -296,6 +300,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinators=coordinators,
         sharing=sharing,
         platforms=platforms,
+        control=control,
     )
     entry.runtime_data = runtime_data
     hass.data[DOMAIN]["device_store"] = device_store
@@ -309,6 +314,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.config_entries.async_forward_entry_setups(entry, platforms)
         for monitor in monitors.values():
             monitor.start()
+        for mac, coordinator in coordinators.items():
+            if (coordinator.profile.get('monitor_only') and coordinator.control_key is None
+                    and coordinator.dispatcher.eligible('unlock')):
+                entry.async_create_background_task(
+                    hass, coordinator.async_refresh_control_key(), f'tuya_ble_lock_control_{mac}')
     except BaseException:
         await async_remove_panel(hass, entry)
         await runtime_data.management.async_close()

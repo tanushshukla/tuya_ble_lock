@@ -51,8 +51,9 @@ def hub_entry(setup):
     hass.data[hub.DOMAIN] = {'credential_store': Mock()}
     hass.config_entries.async_forward_entry_setups = AsyncMock()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
-    coordinator = NS(_keepalive_task=None, _idle_timer=None, _session=AsyncMock())
+    coordinator = NS(profile={}, _keepalive_task=None, _idle_timer=None, _session=AsyncMock())
     with (patch.object(hub, 'DeviceStore', return_value=store),
+          patch.object(hub, 'ControlKeys', return_value=Mock(async_load=AsyncMock())),
           patch.object(hub.dr, 'async_get', return_value=Mock()),
           patch.object(hub.bluetooth, 'async_ble_device_from_address', return_value=None),
           patch.object(hub.bluetooth, 'async_register_callback', return_value=Mock()),

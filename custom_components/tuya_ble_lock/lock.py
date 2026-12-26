@@ -15,7 +15,6 @@ State machine:
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
@@ -36,18 +35,18 @@ async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
     entities = []
     for mac, coordinator in data.coordinators.items():
-        if coordinator.profile.get('monitor_only'):
-            # Neither product has a verified current-state contract.
-            continue
-        entities.append(TuyaBLELock(coordinator, entry))
+        cls = MotorLock if coordinator.profile.get('monitor_only') else TuyaBLELock
+        entities.append(cls(coordinator, entry))
     if entities:
         async_add_entities(entities)
 
 
-class B208Lock(TuyaBLELockEntity, LockEntity):
-    """Only fresh mechanism evidence can establish the lock state."""
+class MotorLock(TuyaBLELockEntity, LockEntity):
+    """B208APRO and H01: state comes only from the lock's own motor reports."""
 
     _attr_name = None
+    _attr_is_locking = False
+    _attr_is_unlocking = False
 
     @property
     def unique_id(self) -> str:
@@ -55,17 +54,29 @@ class B208Lock(TuyaBLELockEntity, LockEntity):
 
     @property
     def available(self) -> bool:
-        return any(self.coordinator.dispatcher.eligible(action) for action in ('lock', 'unlock'))
+        return self.coordinator.dispatcher.eligible('lock')
 
     @property
     def is_locked(self) -> bool | None:
-        return self.coordinator.evidence.locked(datetime.now(UTC))
+        return self.coordinator.locked
 
     async def async_lock(self, **kwargs) -> None:
-        await self.coordinator.async_lock()
+        self._attr_is_locking = True
+        self.async_write_ha_state()
+        try:
+            await self.coordinator.async_lock()
+        finally:
+            self._attr_is_locking = False
+            self.async_write_ha_state()
 
     async def async_unlock(self, **kwargs) -> None:
-        await self.coordinator.async_unlock()
+        self._attr_is_unlocking = True
+        self.async_write_ha_state()
+        try:
+            await self.coordinator.async_unlock()
+        finally:
+            self._attr_is_unlocking = False
+            self.async_write_ha_state()
 
 
 class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):

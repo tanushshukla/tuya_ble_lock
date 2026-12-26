@@ -22,6 +22,7 @@ from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
 from .capabilities import Capabilities, imported_material, v2_material
 from .cloud_identity import resolve_device_id
+from .control import DP_LOCK, DP_MOTOR, DP_UNLOCK, REFUSALS, STALE_KEY_RESULTS, Refused, StaleControlKey
 from .device_profiles import H01, MONITOR_PRODUCTS, valid_address
 from .device_store import DeviceStore
 from .const import (
@@ -95,6 +96,7 @@ class TuyaBLELockSession:
         hub_entry=None,
     ):
         self._monitor_only = monitor_only
+        self._controlling = False
         self._address = (address or '').upper()
         # Keep the original binding independent of in-place store updates.
         self._record = dict(record or {})
@@ -297,7 +299,7 @@ class TuyaBLELockSession:
         """Build encrypted fragments and write via GATT."""
         if self._monitor_only and (cmd, sec_flag) not in (
             (CMD_DEVICE_INFO, self._login_flag), (CMD_PAIR, self._session_flag)
-        ):
+        ) and not (self._controlling and (cmd, sec_flag) == (CMD_DP_WRITE_V4, SEC_V2_SESSION)):
             raise PermissionError('Monitoring only')
         key = self._keys.get(sec_flag)
         if sec_flag != SEC_NONE and not key:
@@ -458,9 +460,66 @@ class TuyaBLELockSession:
                     and self._client.is_connected and self._session_key
                     and self._capabilities.allows('ble', 'read'))
 
-    async def async_control(self, action: str) -> bool:
-        """No directional payload or acceptance contract is verified yet."""
-        return False
+    async def async_control(self, action: str, key=None) -> bool | None:
+        """Send Lock or Unlock once and wait for the lock's own answer.
+
+        True means the lock confirmed it. None means the command may have been
+        received but nothing confirmed it, so the caller must not repeat it.
+        """
+        timestamp = int(time.time())
+        if action == 'lock':
+            dp, dp_type, value = DP_LOCK, 1, b'\x01'
+        elif action == 'unlock' and key is not None:
+            dp, dp_type, value = DP_UNLOCK, 0, key.unlock_payload(timestamp)
+        else:
+            raise ValueError(action)
+        async with self._lock:
+            if not self.authenticated or not self._requires_v2:
+                raise ConnectionError
+            generation = self._generation
+            # Reports already received describe the time before this command.
+            self._take_reports()
+            self._controlling = True
+            try:
+                sn = await self._send_encrypted(
+                    CMD_DP_WRITE_V4, ble_protocol.build_v4_dp(dp, dp_type, value),
+                    SEC_V2_SESSION, material=self._v2_material())
+            finally:
+                self._controlling = False
+            received = False
+            while generation == self._generation and self.authenticated:
+                for frame in self._take_reports():
+                    if frame['cmd'] == CMD_DP_WRITE_V4 and frame['ack_sn'] == sn:
+                        if any(frame['data']):
+                            raise Refused('The lock did not accept the command')
+                        received = True
+                    for report in self._extract_dps_from_frame(frame):
+                        raw = report['raw']
+                        if report['id'] == DP_UNLOCK and action == 'unlock':
+                            result = key.unlock_result(raw, timestamp)
+                            if result == 0:
+                                return True
+                            if result in STALE_KEY_RESULTS:
+                                raise StaleControlKey
+                            if result is not None:
+                                raise Refused(REFUSALS.get(result, 'The lock reported a failure'))
+                        elif report['id'] == DP_LOCK and action == 'lock' and raw in (b'\x00', b'\x01'):
+                            if raw == b'\x01':
+                                return True
+                            if received:
+                                raise Refused('The lock reported a failure')
+                        elif report['id'] == DP_MOTOR and received and raw == (
+                                b'\x00' if action == 'lock' else b'\x01'):
+                            return True
+                await asyncio.sleep(0.05)
+            return None
+
+    def _take_reports(self) -> list[dict]:
+        """Drain complete session frames, publishing their readings on the way."""
+        raw, self._notif_buf = self._notif_buf, []
+        frames = [f for f in parse_frames(self._keys, raw) if f['sec_flag'] == self._session_flag]
+        self._dispatch_dp_reports(frames)
+        return frames
 
     def _discard_report(self) -> None:
         if self._report_timer:

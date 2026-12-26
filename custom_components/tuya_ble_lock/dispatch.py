@@ -1,14 +1,20 @@
-"""One confirmed monitor request, at most one transport handoff."""
+"""One request at a time per lock, and never a second try after an unclear answer."""
 
 import asyncio
+import logging
 
-from . import authorization
+from .control import Refused, StaleControlKey
+
+_LOGGER = logging.getLogger(__name__)
 
 ACK_TIMEOUT_S = 10.0
+BUSY_TIMEOUT_S = 20.0
+CONNECT_TIMEOUT_S = 45.0
+CONNECT_ATTEMPTS = 3
 
 
 def _binding(coordinator) -> dict | None:
-    """No verified live vendor account/registration/grant resolver exists yet."""
+    """Credential changes only: no verified vendor grant resolver exists yet."""
     return None
 
 
@@ -21,40 +27,110 @@ def _generation(route) -> int | None:
 class Dispatcher:
     def __init__(self, coordinator):
         self._coordinator = coordinator
+        self._sent = False
+        self.reason: str | None = None
 
     def binding(self):
         return _binding(self._coordinator)
 
-    def _route(self, action: str, binding):
-        c = self._coordinator
-        if c._stopping or action not in ('lock', 'unlock') or not binding:
-            return None
-        product = c.profile['product_id']
-        ble = c._session
-        # A conflicting target invalidates both routes, even when BLE is offline.
-        session_product = getattr(ble, 'product_id', None)
-        if type(session_product) is not str or session_product != product:
-            return None
-        if ble.authenticated and authorization.allowed(product, action, 'ble', binding):
-            if (generation := _generation(ble)) is not None:
-                return ble, generation
-        cloud = c._entry.runtime_data.sharing.get(c.mac)
-        if cloud is not None and cloud.available and authorization.allowed(product, action, 'tuya', binding):
-            if (generation := _generation(cloud)) is not None:
-                return cloud, generation
-        return None
-
     def eligible(self, action: str) -> bool:
-        return self._route(action, self.binding()) is not None
+        """The owner imported this lock's keys. It may still be asleep or out of range."""
+        c = self._coordinator
+        if c._stopping or action not in ('lock', 'unlock') or not c._session.can_persist:
+            return False
+        return action == 'lock' or c.control_keys.available(c.mac, c.device_id)
 
     async def async_request(self, action: str, *, authorize=None) -> str:
-        def select():
-            binding = self.binding()
-            if not binding or authorize(binding) is not True:
-                return None
-            return self._route(action, binding)
+        """Wait for a turn, connect if needed, then send at most one accepted command."""
+        c = self._coordinator
+        outcome = 'rejected'
+        try:
+            if not self.eligible(action):
+                self.reason = 'Bluetooth keys or the unlock code are missing for this lock'
+                return outcome
+            try:
+                async with asyncio.timeout(BUSY_TIMEOUT_S):
+                    await c._op_lock.acquire()
+            except TimeoutError:
+                self.reason = 'The lock is busy with another request'
+                return outcome
+            self._sent, self.reason = False, None
+            try:
+                key = None
+                if action == 'unlock':
+                    key = c.control_key
+                    if key is None:
+                        await c.async_refresh_control_key()
+                        key = c.control_key
+                    if key is None:
+                        self.reason = 'No unlock code yet. Unlock once in Smart Life, then try again'
+                        return outcome
+                if not await self._connected():
+                    self.reason = 'The lock did not answer over Bluetooth. Close Smart Life and try again'
+                    return outcome
+                try:
+                    outcome = await self._send(action, key, authorize)
+                except StaleControlKey:
+                    # The lock refused the code and stayed put. A newer pairing replaced it.
+                    refused = 'The lock refused the unlock code. Unlock once in Smart Life, then try again'
+                    self.reason = refused
+                    if await c.async_refresh_control_key() and await self._connected():
+                        try:
+                            outcome = await self._send(action, c.control_key, authorize)
+                        except StaleControlKey:
+                            self.reason = refused
+                return outcome
+            except asyncio.CancelledError:
+                if self._sent:
+                    outcome = 'uncertain'
+                raise
+            finally:
+                if c._session.is_connected:
+                    c._reset_idle_timer()
+                c._op_lock.release()
+        finally:
+            c.record_command_outcome(outcome)
 
-        return await self._async_guarded(select, lambda route: route.async_control(action), authorize)
+    async def _connected(self) -> bool:
+        """Locks sleep between advertisements. Nothing has been sent yet, so retry."""
+        c = self._coordinator
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                for attempt in range(CONNECT_ATTEMPTS):
+                    if c._stopping:
+                        return False
+                    if c._session.authenticated or await c._session.async_connect():
+                        return True
+                    await asyncio.sleep(0.5)
+        except TimeoutError:
+            pass
+        finally:
+            c._publish_transport(contact=True)
+        return False
+
+    async def _send(self, action, key, authorize) -> str:
+        c = self._coordinator
+        if not self.eligible(action) or (authorize is not None and authorize() is not True):
+            self.reason = 'This request is no longer valid'
+            return 'rejected'
+        self.reason = None
+        self._sent = True
+        try:
+            async with asyncio.timeout(ACK_TIMEOUT_S):
+                confirmed = await c._session.async_control(action, key)
+        except StaleControlKey:
+            self._sent = False
+            raise
+        except Refused as exc:
+            self.reason = str(exc)
+            return 'rejected'
+        except Exception as exc:
+            _LOGGER.debug('Command interrupted: %s', type(exc).__name__)
+            confirmed = None
+        if confirmed is True:
+            return 'accepted'
+        self.reason = 'The lock did not confirm. Check the door before trying again'
+        return 'uncertain'
 
     async def _async_guarded(self, select, send, authorize, *, readback=None) -> str:
         """Select an authorized route under the operation lock; send once and verify in place."""
