@@ -1,5 +1,6 @@
 """Home Assistant authenticated admin commands for the lock panel."""
 
+from contextlib import suppress
 from time import time
 
 import voluptuous as vol
@@ -33,8 +34,14 @@ def _subscribe(hass, connection, msg, manager):
     key = msg['id']
 
     def retire():
-        connection.subscriptions.pop(key, None)
+        if connection.subscriptions.get(key) is not unsubscribe:
+            return
+        del connection.subscriptions[key]
         unsubscribe()
+        # The socket can outlive its authority or hub. No snapshot or reason
+        # may be disclosed here, and a closing socket must not block unload.
+        with suppress(Exception):
+            connection.send_event(key, {'invalidated': True})
 
     @callback
     def update():

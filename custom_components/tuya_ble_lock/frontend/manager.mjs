@@ -8,7 +8,7 @@ const styles = `
   header,nav,.row,form { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
   header { background:var(--app-header-background-color,var(--card-background-color));
     color:var(--app-header-text-color); padding:6px 16px; min-height:58px }
-  h1,h2,h3,h4,p { margin:0 } h1,h3 { font-size:1.2rem } h2 { font-size:1.6rem }
+  h1,h2,h3,h4,p { margin:0 } h1,h3 { font-size:1.2rem } h2 { font-size:1.6rem; margin-bottom:14px }
   h4 { font-size:1rem } main { max-width:1080px; margin:auto; padding:16px clamp(12px,4vw,40px) 60px }
   nav { gap:4px; padding-bottom:14px; margin-bottom:20px; border-bottom:1px solid var(--divider-color) }
   button,input,select,a { min-height:44px; max-width:100%; font:inherit; padding:9px 14px;
@@ -89,13 +89,28 @@ function namedForm(label, control, save) {
   };
   return form;
 }
-function nameField(name = '') {
+function nameField(name = '', label = name) {
   const input = el('input');
-  input.setAttribute('aria-label', name ? `New display name for ${name}` : 'Member display name');
+  input.setAttribute('aria-label', name ? `New display name for ${label}` : 'Member display name');
   input.placeholder = 'Display name';
   input.maxLength = 100;
   input.value = name;
   return input;
+}
+function reference(id, records, key) {
+  const prefix = id.slice(0, 8);
+  return records.some(row => row[key] !== id && row[key].startsWith(prefix)) ? id : prefix;
+}
+function memberLabel(data, member) {
+  const {member_id, name} = member;
+  return data.members.some(other => other.member_id !== member_id && other.name === name)
+    ? `${name} · ${reference(member_id, data.members, 'member_id')}` : name;
+}
+function registration(data, target) {
+  return reference(target, [...data.locks, ...data.assignments], 'target');
+}
+function lockLabel(data, lock) {
+  return `${lock.name} · ${lock.model} · ${registration(data, lock.target)}`;
 }
 function members(section, data, edit) {
   section.append(el('p', 'Private household directory. Adding a person or linking a lock grants no access. Unlinking or deleting local records never revokes access.', 'notice'),
@@ -103,15 +118,17 @@ function members(section, data, edit) {
   if (edit) section.append(namedForm('Add member', nameField(), name => edit({op:'create', name})));
   if (!data.members.length) section.append(el('p', 'No members to show.'));
   const grid = group('grid');
-  for (const {member_id, name} of data.members) {
+  for (const member of data.members) {
+    const {member_id} = member;
+    const name = memberLabel(data, member);
     const card = el('article');
     const links = data.assignments.filter(a => a.member_id === member_id);
     card.append(el('h3', name));
-    if (edit) card.append(namedForm('Rename', nameField(name), value => edit({op:'rename', member_id, name:value})));
+    if (edit) card.append(namedForm('Rename', nameField(member.name, name), value => edit({op:'rename', member_id, name:value})));
     if (!links.length) card.append(el('p', 'No linked locks', 'muted'));
     for (const link of links) {
       const lock = data.locks.find(l => !link.orphaned && l.target === link.target);
-      const title = lock?.name ?? `Former registration · ${link.target.slice(0, 8)}`;
+      const title = lock ? lockLabel(data, lock) : `Former registration · ${registration(data, link.target)}`;
       const row = group('row detail', el('strong', title), el('span', credentialBadge(link), 'badge'));
       if (edit) row.append(button('Unlink', () => edit({op:'unlink', assignment_id:link.assignment_id},
         `Unlink ${name} from ${title}? This removes only the local link and does not revoke access on the lock.`)));
@@ -123,7 +140,7 @@ function members(section, data, edit) {
         const select = el('select');
         select.setAttribute('aria-label', `Lock for ${name}`);
         for (const lock of choices) {
-          const option = el('option', `${lock.name} · ${lock.model} · ${lock.target.slice(0, 8)}`);
+          const option = el('option', lockLabel(data, lock));
           option.value = lock.target;
           select.append(option);
         }
@@ -161,25 +178,31 @@ function activity(card, lock, data) {
     }
   }
 }
-function locks(section, page, data, refresh) {
+function locks(section, page, data, refresh, controls) {
   section.append(el('p', {
     Locks:'Last reports only. Motor values do not establish door position or current security. Refresh requests a Bluetooth reading; a new report is not guaranteed.',
     Credentials:'Use Smart Life for enrollment and revocation. Device slots and access cannot be verified here. Local links describe intent only.',
     Activity:'Uploads may be delayed or incomplete. Reports can repeat and do not establish transitions, identity or current state. Command acceptance does not prove a physical change.',
     Settings:'Register locks and configure keys in the integration. Persistent listening is optional and defaults off. Use the existing device switch; listening can delay Smart Life and use more battery.',
   }[page], 'muted'));
-  if (page === 'Settings' || !data.locks.length) section.append(configLink());
+  if (page === 'Settings' || !data.locks.length) {
+    const link = configLink();
+    controls.set('config', link);
+    section.append(link);
+  }
   if (!data.locks.length) section.append(el('p', 'No matching registrations available. Check hub configuration.'));
   const grid = group('grid');
   for (const lock of data.locks) {
     const card = el('article');
-    card.append(el('small', `${lock.model} · ${lock.target.slice(0, 8)}`), el('h3', lock.name));
+    card.append(el('small', `${lock.model} · ${registration(data, lock.target)}`), el('h3', lock.name));
     if (page === 'Locks' || page === 'Settings') {
       card.append(group('row', el('strong', 'Bluetooth'), el('span', lock.available ? 'Authenticated' : 'Offline', 'badge')));
       if (lock.failure_stage) card.append(el('p', `Failed at: ${lock.failure_stage}`, 'notice'));
       if (page === 'Locks') {
-        card.append(reading('Battery', lock.readings.battery_percent, '%'), reading('Raw motor', lock.readings.motor_report),
-          button('Refresh', refresh && lock.actions.refresh?.supported ? () => refresh(lock.target) : null, 'primary'));
+        const update = button('Refresh', refresh && lock.actions.refresh?.supported ? () => refresh(lock.target) : null, 'primary');
+        update.setAttribute('aria-label', `Refresh · ${lockLabel(data, lock)}`);
+        controls.set(`refresh:${lock.target}`, update);
+        card.append(reading('Battery', lock.readings.battery_percent, '%'), reading('Raw motor', lock.readings.motor_report), update);
         if (!lock.actions.refresh?.supported) card.append(el('small', lock.actions.refresh?.reason ?? 'Refresh unavailable'));
         disabledActions(card, lock, {lock:'Lock', unlock:'Unlock'});
       } else {
@@ -190,7 +213,7 @@ function locks(section, page, data, refresh) {
       for (const kind of ['Fingerprint', 'PIN']) card.append(el('h4', `${kind} slots · Unknown`, 'detail'),
         el('small', 'Source unavailable · No device verification'));
       const names = data.members.filter(m => data.assignments.some(a => !a.orphaned && a.target === lock.target && a.member_id === m.member_id));
-      card.append(el('p', `Intended members: ${names.map(m => m.name).join(', ') || 'None'}`));
+      card.append(el('p', `Intended members: ${names.map(m => memberLabel(data, m)).join(', ') || 'None'}`));
       disabledActions(card, lock, {read_credentials:'Read slots', enroll:'Enroll', revoke:'Revoke'});
     } else activity(card, lock, data);
     grid.append(card);
@@ -225,7 +248,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   }
   reset() {
     this.epoch++;
-    this.data = this.view = this.heading = null;
+    this.data = this.view = this.heading = this.content = this.controls = null;
     this.busy = false;
     this.unsubscribe?.();
     this.unsubscribe = null;
@@ -267,16 +290,25 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     this.render('Loading lock manager…');
     try {
       const stop = await this.connection.subscribeMessage(data => {
-        if (epoch !== this.epoch || data.revision < this.data?.revision) return;
+        if (epoch !== this.epoch) return;
+        if (data.invalidated) {
+          this.reset();
+          this.render('Session ended. Check administrator access and hub setup.', true);
+          return;
+        }
+        if (data.revision < this.data?.revision) return;
         const previous = this.data;
         this.data = data;
         // Routine telemetry must not interrupt typing. Registration changes must.
         if (previous && this.page === 'Members' && previous.revision === data.revision &&
             previous.editable === data.editable && targets(previous) === targets(data)) return;
-        this.render(notice);
+        if (previous) this.renderContent();
+        else this.render(notice);
         notice = '';
       }, this.message('subscribe'), false);
-      const release = () => Promise.resolve(stop()).catch(() => {});
+      const release = async () => {
+        try { await stop(); } catch { /* The server may already have retired it. */ }
+      };
       if (epoch === this.epoch) this.unsubscribe = release;
       else release();
     } catch {
@@ -308,7 +340,6 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   }
   render(message = '', retry = false) {
     const data = this.data;
-    const view = this.view = {revision:data?.revision};
     const header = el('header');
     const menu = this.menu = el('ha-menu-button');
     menu.hass = this.ha;
@@ -335,7 +366,6 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     }
     const nav = el('nav');
     nav.setAttribute('aria-label', 'Lock management');
-    const section = el('section');
     const heading = el('h2', this.page);
     heading.tabIndex = -1;
     this.heading = heading;
@@ -344,13 +374,29 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
       if (page === this.page) b.setAttribute('aria-current', 'page');
       nav.append(b);
     }
-    section.append(heading);
+    this.content = el('div');
+    main.append(nav, heading, this.content);
+    this.renderContent();
+  }
+  renderContent() {
+    // Keep navigation, the menu, hub selector and heading mounted on updates.
+    // Track focus inside the changing content by operation and full target ID.
+    const active = this.shadowRoot.activeElement;
+    const focused = this.controls && [...this.controls].find(([, node]) => node === active)?.[0];
+    const controls = this.controls = new Map();
+    const data = this.data;
+    const view = this.view = {revision:data.revision};
+    const section = el('section');
     if (!data.editable) section.append(el('p', 'Directory unavailable. Editing is disabled.', 'notice'));
     if (this.page === 'Members') {
       members(section, data, data.editable && !this.busy && ((change, warning) =>
         this.send(view, 'edit', {revision:view.revision, change}, warning)));
-    } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})));
-    main.append(nav, section);
+    } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls);
+    this.content.replaceChildren(section);
+    if (focused) {
+      const next = controls.get(focused);
+      (next && !next.disabled ? next : this.heading).focus({preventScroll:true});
+    }
   }
 }
 

@@ -65,7 +65,7 @@ async def test_admin_revoked(tmp_path):
         sent.clear()
         conn.user.groups = []
         entry.runtime_data.coordinators[MAC].async_update_listeners()
-        assert sent == []
+        assert sent == [dict(type='event', id=1, event={'invalidated': True})]
         assert set(conn.subscriptions) == {'auth'}
         request(hass, entry, conn, 'snapshot')
         assert sent[-1]['error']['code'] == 'unauthorized'
@@ -81,7 +81,23 @@ async def test_deactivation_without_updates(tmp_path):
         hass.bus.async_fire(EVENT_USER_UPDATED, {'user_id': conn.user.id})
         await hass.async_block_till_done()
         assert set(conn.subscriptions) == {'auth'}
-        assert len(conn.sent) == 2
+        assert conn.sent[2:] == [dict(type='event', id=1, event={'invalidated': True})]
+        conn.async_handle_close()
+
+
+@offline
+async def test_snapshot_failure_retires_open_subscription(tmp_path):
+    async with installation(tmp_path) as (hass, entry, *_):
+        conn = await connection(hass)
+        request(hass, entry, conn, 'subscribe')
+        data = entry.runtime_data
+        with patch.object(data.management, 'snapshot', side_effect=ValueError('private')):
+            data.coordinators[MAC].async_update_listeners()
+        data.coordinators[MAC].async_update_listeners()
+        assert conn.sent[2:] == [dict(type='event', id=1, event={'invalidated': True})]
+        assert set(conn.subscriptions) == {'auth'}
+        request(hass, entry, conn, 'snapshot')
+        assert conn.sent[-1]['success']
         conn.async_handle_close()
 
 
@@ -130,7 +146,14 @@ async def test_queued_connection_loss(tmp_path, reason):
         await hass.async_block_till_done(wait_background_tasks=True)
         assert data.directory.snapshot()['revision'] == 0
         assert not conn.subscriptions and not data.management._subscriptions
-        assert not any(m['type'] == 'event' for m in conn.sent[2:])
+        events = [m for m in conn.sent[2:] if m['type'] == 'event']
+        terminal = [dict(type='event', id=1, event={'invalidated': True})]
+        if reason == 'token_without_close':
+            assert events == terminal
+        elif reason == 'user':  # Removal and socket close can race.
+            assert events in ([], terminal)
+        else:
+            assert not events
         if reason == 'token_without_close':
             conn.async_handle_close()
 
@@ -164,6 +187,7 @@ async def test_unload(tmp_path):
             request(hass, entry, conn, 'subscribe')
             assert await hass.config_entries.async_reload(entry.entry_id)
         assert listeners == [] and set(conn.subscriptions) == {'auth'}
+        assert conn.sent[-1] == dict(type='event', id=3, event={'invalidated': True})
         request(hass, entry, conn, 'subscribe')
         assert conn.sent[-1]['id'] == 4 and conn.sent[-1]['type'] == 'event'
         conn.async_handle_close()

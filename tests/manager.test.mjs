@@ -11,10 +11,19 @@ class Element {
   set textContent(value) { this.replaceChildren(String(value)); }
   get textContent() { return this.children.map(c => c.textContent ?? c).join(''); }
   setAttribute(key, value) { this.attrs[key] = String(value); }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  append(...nodes) {
+    for (const node of nodes) if (node instanceof Element) node.parent = this;
+    this.children.push(...nodes);
+  }
+  replaceChildren(...nodes) {
+    const root = this.getRootNode();
+    if (root.activeElement !== this && this.all().includes(root.activeElement)) root.activeElement = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  getRootNode() { return this.parent?.getRootNode() ?? this; }
   attachShadow() { return this.shadowRoot = new Element('shadow'); }
-  focus() {}
+  focus() { if (!this.disabled) this.getRootNode().activeElement = this; }
   all(tag) {
     return [this, ...this.children.flatMap(c => c instanceof Element ? c.all() : [])]
       .filter(c => !tag || c.tag === tag);
@@ -39,7 +48,7 @@ const snapshot = {
     readings: { battery_percent: { value: 0, source: 'ble' }, motor_report: null },
     actions: { refresh: { supported: true } } }],
 };
-function mount() {
+function mount(onRelease) {
   const panel = new Panel(), events = {}, calls = [], subscriptions = [];
   let removed = 0;
   const connection = {
@@ -48,7 +57,7 @@ function mount() {
     removeEventListener(k) { delete events[k]; },
     async subscribeMessage(fn, msg, resubscribe) {
       subscriptions.push({fn, msg, resubscribe});
-      return () => { removed++; };
+      return () => { removed++; onRelease?.(); };
     },
   };
   const hass = {connection, user: {is_admin: true, id: '1'}, async callWS(msg) {
@@ -206,4 +215,81 @@ test('a slow refresh cannot restore a removed target at the same directory revis
   finish(snapshot);
   await pending;
   assert.equal(root.all('h3').length, 0);
+});
+
+test('terminal subscription event clears private data and invalidates still-connected forms', async () => {
+  const {root, subscriptions, calls, removed} = mount();
+  const publish = subscriptions[0].fn;
+  publish({...snapshot, members:[{member_id:'m', name:'Confidential'}]});
+  root.button('Members').onclick();
+  const form = root.all('form')[0];
+  form.all('input')[0].value = 'Stale';
+  assert.match(root.textContent, /Confidential/);
+  publish({invalidated:true});
+  publish(snapshot);
+  assert.doesNotMatch(root.textContent, /Confidential/);
+  assert.equal(root.all('form').length, 0);
+  await submit(form);
+  assert.deepEqual(calls, []);
+  assert.equal(removed(), 1);
+});
+
+test('same-name people and locks have distinct visible references and confirmation text', async () => {
+  const {root, subscriptions, calls} = mount();
+  subscriptions[0].fn({...snapshot,
+    members:['person01more','person02more'].map(member_id => ({member_id, name:'Kim'})),
+    locks:['target01more','target02more'].map(target => ({...snapshot.locks[0],target,name:'Hall'})),
+    assignments:[{assignment_id:'row2',member_id:'person02more',target:'target02more'}]});
+  root.button('Members').onclick();
+  const cards = root.all('article');
+  assert.match(cards[0].all('h3')[0].textContent, /Kim.*person01/);
+  assert.match(cards[1].all('h3')[0].textContent, /Kim.*person02/);
+  assert.match(cards[1].all('strong')[0].textContent, /Hall.*H01.*target02/);
+  globalThis.window = {confirm(text) {
+    assert.match(text, /Kim.*person02.*Hall.*H01.*target02/);
+    return true;
+  }};
+  await root.button('Unlink').onclick();
+  assert.deepEqual(calls[0].change, {op:'unlink',assignment_id:'row2'});
+});
+
+test('telemetry preserves keyboard focus on navigation, hub, refresh and settings link', () => {
+  const {panel, root, subscriptions} = mount();
+  panel.panel = {config:{entry_ids:['hub','second'],generation:'multi'}};
+  const publish = subscriptions[1].fn;
+  const second = {...snapshot.locks[0], target:'second'};
+  publish({...snapshot, locks:[snapshot.locks[0], second]});
+  const check = (find, data) => {
+    find().focus();
+    assert.equal(root.activeElement, find());
+    publish(data);
+    assert.ok(root.activeElement === find());
+  };
+  check(() => root.button('Activity'), {...snapshot, locks:[second,snapshot.locks[0]]});
+  check(() => root.all('select')[0], {...snapshot, locks:[second,snapshot.locks[0]]});
+  const refresh = () => root.all('article').find(c => c.textContent.includes('second')).button('Refresh');
+  check(refresh, {...snapshot, locks:[snapshot.locks[0], {...second,available:true}]});
+  assert.match(root.textContent, /Authenticated/);
+  root.button('Settings').onclick();
+  check(() => root.all('h2')[0], snapshot);
+  check(() => root.all('a')[0], snapshot);
+});
+
+test('duplicate labels remain distinct when short ID prefixes collide', () => {
+  const {root, subscriptions} = mount();
+  const ids = ['12345678a', '12345678b'];
+  subscriptions[0].fn({...snapshot,
+    members:ids.map(member_id => ({member_id, name:'Kim'})),
+    locks:ids.map(target => ({...snapshot.locks[0], target, name:'Hall'}))});
+  root.button('Members').onclick();
+  assert.equal(new Set(root.all('h3').map(el => el.textContent)).size, 2);
+  assert.equal(new Set(root.all('option').map(el => el.textContent)).size, 2);
+});
+
+test('failed unsubscribe cannot prevent clearing a revoked view', async () => {
+  const {root, subscriptions} = mount(() => { throw Error('already retired'); });
+  await setImmediate();
+  subscriptions[0].fn({invalidated:true});
+  assert.equal(root.all('article').length, 0);
+  assert.match(root.textContent, /Session ended/);
 });
