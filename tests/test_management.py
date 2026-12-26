@@ -445,6 +445,17 @@ async def test_unavailable_inventory_preserves_links(tmp_path, broken):
             assert await asyncio.to_thread(metadata) == before
             if broken is None:
                 assert not loaded or not entry.runtime_data.management.snapshot()['editable']
+                other = '02:00:00:00:00:99'
+                assert other != MAC
+                fresh = DeviceStore(hass)
+                with pytest.raises(ValueError, match='Missing device inventory'):
+                    await fresh.async_add_device(other, dict(BETA, uuid='z' * 16, virtual_id='other'))
+                await fresh.async_load()
+                with pytest.raises(ValueError, match='Missing device inventory'):
+                    await fresh.async_remove_device(other)
+                with pytest.raises(ValueError, match='Missing device inventory'):
+                    await fresh.async_update_device(other, name='Other')
+                assert await asyncio.to_thread(metadata) == before
                 assert not await asyncio.to_thread(path.exists)
             else:
                 assert not loaded

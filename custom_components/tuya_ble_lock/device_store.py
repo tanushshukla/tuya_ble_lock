@@ -93,6 +93,7 @@ class DeviceStore:
         async with self._lock:
             latest = await self._read_inventory()
             if latest is None:
+                await self._store.async_check_new_inventory()
                 latest = {'devices': {}}
             devices = latest['devices']
             generations = latest.setdefault('generations', {})

@@ -49,6 +49,19 @@ class DirectoryStore:
             raise ValueError('Directory storage unavailable')
         return data
 
+    async def async_check_new_inventory(self):
+        """The shared inventory may have links even before any entry is loaded."""
+        def registration_keys():
+            try:
+                return [path.name for path in Path(self._store.path).parent.iterdir()
+                        if path.match(f'{DOMAIN}.directory.*.registrations')]
+            except FileNotFoundError:
+                return []  # First installation, before HA creates storage.
+
+        for key in await self.hass.async_add_executor_job(registration_keys):
+            if await DirectoryStore(self.hass, key).async_load():
+                raise ValueError('Missing device inventory')
+
     async def async_save(self, data):
         # Store can log a write failure and return normally.
         # Cancellation cannot stop an executor write. Keep the directory lock
