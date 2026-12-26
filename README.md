@@ -20,6 +20,17 @@ Optional read-only EU monitoring adds historical motor and access reports. A clo
 
 Setup relies on the official integration's runtime device data, which may change. When the advertisement lacks a readable UUID, the address association relies on your confirmation. BLE credentials are stored locally. This fork removes credential sensors for all products; earlier recorder data and backups may still contain secrets. Never post unredacted logs, captures or storage files.
 
+### Lock manager (administrators)
+
+Open **Lock manager** in the Home Assistant sidebar (`/tuya-ble-lock-manager`) after the hub loads. The bundled panel needs no dashboard changes, extra account or subscription. Keep Smart Life paired. Use **Settings → Open integration settings** for existing setup options and the normal Add integration flow above for new registrations. Persistent listening stays optional and off by default. The panel leaves cloud polling and bindings unchanged.
+
+- **Locks:** Refresh requests the existing read-only Bluetooth update. It may be debounced. Check source and receipt time; an authenticated connection or historical raw motor value does not establish current security, door position or access.
+- **Members:** Create or rename a display name, then link intended locks in the hub's private local directory. Never enter PINs, passwords or biometric data. Linking grants no access. Unlink every assignment before deleting a member. Neither operation revokes access. Removed registrations remain separate: review the old link, unlink it and explicitly choose the new registration. On disconnect or conflict, review refreshed data before entering changes again.
+- **Credentials:** Fingerprint and PIN slots remain unknown. Manage actual access in Smart Life using supported device procedures. Physical controls, enrollment, revocation and credential readback are unavailable here for both models.
+- **Activity:** Motor reports, access/alarms and command outcomes are separate. Uploads may be delayed, repeated or missing; no identity or successful physical change is inferred.
+
+Protect private storage and backups. Before deployment, back up configuration, registries, dashboards, hub and device storage, `tuya_ble_lock.directory.<entry_id>` with its `.registrations` and `.registrations.retired` files, and component code together. Verify configuration, get fresh approval for any Core restart and compare entities and integrations afterward. Restore matching code and data together; never downgrade an H01 registration to a generic control profile.
+
 ### Upstream guide for other models
 
 The features, controls and examples below apply to other profiles. Their state estimates may be optimistic.

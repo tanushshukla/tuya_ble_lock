@@ -31,6 +31,7 @@ from .directory import Directory, DirectoryStore
 from .device_profiles import MONITOR_PRODUCTS, async_load_profile
 from .models import TuyaBLELockData
 from .management import Management
+from .panel import async_register_panel, async_remove_panel
 from .sharing import SharingAdapter
 
 _LOGGER = logging.getLogger(__name__)
@@ -304,10 +305,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await runtime_data.management.async_start()
         build_monitors(hass, entry)
+        await async_register_panel(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, platforms)
         for monitor in monitors.values():
             monitor.start()
     except BaseException:
+        await async_remove_panel(hass, entry)
         await runtime_data.management.async_close()
         await asyncio.gather(*(monitor.async_close() for monitor in monitors.values()))
         raise
@@ -324,6 +327,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator._stopping = True
     if manager := getattr(data, 'management', None):
         await manager.async_close()
+        await async_remove_panel(hass, entry)
     await asyncio.gather(*(
         coordinator.async_shutdown() if hasattr(coordinator, 'async_shutdown')
         else coordinator._session.async_disconnect()
