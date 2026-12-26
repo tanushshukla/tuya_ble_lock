@@ -93,6 +93,29 @@ cloud settings intact. Older backups can still contain the keys, and restoring
 one can restore a binding. To replace an imported pair, first remove it
 explicitly. A hub reload briefly interrupts all its locks.
 
+## Bluetooth reports and persistent listening
+
+The 0.4.0b3 pilot adds four diagnostics per lock. The motor report shows the
+last raw Bluetooth value (0 for outside handle disengagement, 1 for engagement
+on the tested product). Battery shows the last Bluetooth percentage. Each has
+its own receipt time. A repeated value can have a new receipt time. The lock
+may send delayed data, and the handle can disengage within seconds. A receipt
+time tells you when Home Assistant heard the report. It cannot establish when
+the event happened or whether the door is secure.
+
+These diagnostics start unknown on integration setup. Disconnecting leaves
+the last received values visible. Cloud refreshes and conflicts with older
+cloud history cannot replace them. Check Bluetooth transport separately to
+see whether the lock is connected now.
+
+For brief listening, press **Refresh status** and wait for **authenticated**.
+For longer monitoring, use the lock's optional persistent Bluetooth switch.
+It defaults off. Keeping a lock connected occupies a Bluetooth slot, may
+increase battery use and can delay a phone connection. Try a single lock
+first. Turning the switch off stops persistent listening and requests a
+disconnect. Wait for the connection to close before using Smart Life nearby.
+A radio outage or reconnect delay can still leave gaps.
+
 ## Optional EU cloud monitoring
 
 Monitoring through the developer API starts **off**. In Settings → Devices &
