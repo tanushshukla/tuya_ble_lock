@@ -1,32 +1,43 @@
-"""One explicit B208APRO request, at most one transport handoff."""
+"""One confirmed monitor request, at most one transport handoff."""
 
 import asyncio
+
+from . import authorization
+
+
+def _binding(coordinator) -> dict | None:
+    """No verified live vendor account/registration/grant resolver exists yet."""
+    return None
 
 
 class Dispatcher:
     def __init__(self, coordinator):
         self._coordinator = coordinator
 
-    def _route(self, action: str):
+    def binding(self):
+        return _binding(self._coordinator)
+
+    def _route(self, action: str, binding):
         c = self._coordinator
-        if c._stopping or action not in ('lock', 'unlock'):
+        if c._stopping or action not in ('lock', 'unlock') or not binding:
             return None
+        product = c.profile['product_id']
         ble = c._session
-        if ble.authenticated and ble._capabilities.allows('ble', action):
+        if ble.authenticated and authorization.allowed(product, action, 'ble', binding):
             return ble
         cloud = c._entry.runtime_data.sharing.get(c.mac)
-        if cloud is not None and cloud.available and cloud._allowed(action):
+        if cloud is not None and cloud.available and authorization.allowed(product, action, 'tuya', binding):
             return cloud
         return None
 
     def eligible(self, action: str) -> bool:
-        return self._route(action) is not None
+        return self._route(action, self.binding()) is not None
 
-    async def async_request(self, action: str) -> str:
+    async def async_request(self, action: str, *, authorize=None) -> str:
         c = self._coordinator
         outcome = 'rejected'
         try:
-            if c._stopping or c._op_lock.locked():
+            if authorize is None or c._stopping or c._op_lock.locked():
                 return outcome
             # Even an unlocked asyncio.Lock may have an earlier waiter waking.
             # Acquire only if this can finish without yielding to the loop.
@@ -36,12 +47,27 @@ class Dispatcher:
             except TimeoutError:
                 return outcome
             try:
-                route = self._route(action)
+                try:
+                    binding = self.binding()
+                    if not binding or authorize(binding) is not True:
+                        return outcome
+                    route = self._route(action, binding)
+                except Exception:
+                    return outcome
                 if route is None:
                     return outcome
+                local = route is c._session
                 outcome = 'uncertain'
                 try:
                     acknowledged = await route.async_control(action)
+                    # A late response cannot establish success after a lost session.
+                    if local:
+                        if route is not c._session or not route.is_connected or not route.authenticated:
+                            return outcome
+                    elif route is not c._entry.runtime_data.sharing.get(c.mac) or not route.available:
+                        return outcome
+                    if authorize(self.binding()) is not True:
+                        return outcome
                 except Exception:
                     # No retry, alternate route, or disclosure of transport details.
                     return outcome

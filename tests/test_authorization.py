@@ -40,3 +40,26 @@ def test_unknown_scope_and_missing_binding(product, monitor_binding):
     assert not allowed(product, 'toggle', 'ble', monitor_binding)
     assert not allowed(product, 'unlock', 'unknown', monitor_binding)
     assert not allowed(product, 'unlock', 'tuya', {})
+
+
+def test_guards_before_synthetic_verifier(monkeypatch, product, monitor_binding):
+    from custom_components.tuya_ble_lock import authorization
+
+    calls = []
+
+    def verify(binding):
+        calls.append(binding)
+        return True
+
+    monkeypatch.setattr(authorization, '_VERIFIERS', {
+        (product, 'unlock', 'ble'): verify, ('unknown', 'unlock', 'ble'): verify,
+        (product, 'toggle', 'ble'): verify, (product, 'unlock', 'other'): verify})
+    binding = monitor_binding | {'grant': True}
+    assert not allowed(product, 'unlock', 'ble', monitor_binding)
+    assert not allowed(product, 'unlock', 'ble', binding | {'product_id': 'foreign'})
+    assert not allowed('unknown', 'unlock', 'ble', binding | {'product_id': 'unknown'})
+    assert not allowed(product, 'toggle', 'ble', binding)
+    assert not allowed(product, 'unlock', 'other', binding)
+    assert not calls
+    assert allowed(product, 'unlock', 'ble', binding)
+    assert calls == [binding]

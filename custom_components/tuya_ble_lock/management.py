@@ -1,6 +1,6 @@
 """Private, read-only projections of the hub and local household edits."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 import re
 from unicodedata import normalize
 
@@ -68,6 +68,7 @@ class Management:
         self.closed = False
         self._bindings = {}
         self._subscriptions = {}
+        self.confirmations = {}
 
     async def async_start(self):
         if not self.directory.editable or not hasattr(self.data.device_store, 'registration'):
@@ -128,7 +129,12 @@ class Management:
             actions['refresh'] = dict(supported=True, reason=None)
             coverage = state.get('cloud_coverage') if reports else None
             stage = state.get('failure_stage')
+            now = datetime.now(UTC)
+            outcome = state.get('command_outcome')
             locks.append(dict(target=target, name=_display_name(coordinator, model), model=model,
+                              handle=coordinator.evidence.value('handle', now),
+                              door=None,  # No verified door-position mapping on either model.
+                              outcome=outcome if outcome in ('accepted', 'rejected', 'uncertain') else None,
                               available=state.get('ble_transport') == 'authenticated',
                               failure_stage=stage if stage in _FAILURES else None,
                               coverage=coverage if coverage in ('partial', 'complete') else 'unavailable',
@@ -166,6 +172,9 @@ class Management:
 
     async def async_close(self) -> None:
         self.closed = True
+        for connection in self.confirmations:
+            connection.subscriptions.pop(self, None)
+        self.confirmations.clear()
         for retire in tuple(self._subscriptions.values()):
             retire()
         self._bindings.clear()

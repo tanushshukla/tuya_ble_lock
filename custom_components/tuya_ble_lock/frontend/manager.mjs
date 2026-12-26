@@ -155,14 +155,17 @@ function members(section, data, edit) {
   section.append(grid);
 }
 
-function disabledActions(card, lock, actions) {
+function deviceActions(card, lock, actions, command) {
   const row = group('row');
   const reasons = new Set();
   for (const [key, label] of Object.entries(actions)) {
-    const control = button(label, null);
+    const enabled = command && lock.actions[key]?.supported === true;
+    const control = button(label, enabled ? event => {
+      if (event.isTrusted === true) return command(lock, key, label);
+    } : null);
     control.setAttribute('aria-label', `${label} · ${lock.name}`);
     row.append(control);
-    reasons.add(lock.actions[key]?.reason ?? 'Device authorization unavailable');
+    if (!lock.actions[key]?.supported) reasons.add(lock.actions[key]?.reason ?? 'Device authorization unavailable');
   }
   card.append(row, el('small', [...reasons].join(' · ')));
 }
@@ -178,7 +181,7 @@ function activity(card, lock, data) {
     }
   }
 }
-function locks(section, page, data, refresh, controls) {
+function locks(section, page, data, refresh, controls, command) {
   section.append(el('p', {
     Locks:'Last reports only. Motor values do not establish door position or current security. Refresh requests a Bluetooth reading; a new report is not guaranteed.',
     Credentials:'Use Smart Life for enrollment and revocation. Device slots and access cannot be verified here. Local links describe intent only.',
@@ -204,7 +207,10 @@ function locks(section, page, data, refresh, controls) {
         controls.set(`refresh:${lock.target}`, update);
         card.append(reading('Battery', lock.readings.battery_percent, '%'), reading('Raw motor', lock.readings.motor_report), update);
         if (!lock.actions.refresh?.supported) card.append(el('small', lock.actions.refresh?.reason ?? 'Refresh unavailable'));
-        disabledActions(card, lock, {lock:'Lock', unlock:'Unlock'});
+        card.append(el('p', `Handle engagement · ${lock.handle === true ? 'Engaged' : lock.handle === false ? 'Disengaged' : 'Unknown'}`),
+          el('p', `Door position · ${lock.door === 'open' ? 'Open' : lock.door === 'closed' ? 'Closed' : 'Unknown'}`),
+          el('p', `Last command outcome · ${lock.outcome ?? 'None'}`));
+        deviceActions(card, lock, {lock:'Lock', unlock:'Unlock'}, command);
       } else {
         card.append(el('p', `Developer history coverage: ${lock.coverage}`),
           el('p', `Monitoring only · ${lock.actions.lock?.reason ?? 'Device controls unavailable'}`));
@@ -214,7 +220,7 @@ function locks(section, page, data, refresh, controls) {
         el('small', 'Source unavailable · No device verification'));
       const names = data.members.filter(m => data.assignments.some(a => !a.orphaned && a.target === lock.target && a.member_id === m.member_id));
       card.append(el('p', `Intended members: ${names.map(m => memberLabel(data, m)).join(', ') || 'None'}`));
-      disabledActions(card, lock, {read_credentials:'Read slots', enroll:'Enroll', revoke:'Revoke'});
+      deviceActions(card, lock, {read_credentials:'Read slots', enroll:'Enroll', revoke:'Revoke'});
     } else activity(card, lock, data);
     grid.append(card);
   }
@@ -327,13 +333,21 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     this.busy = true;
     this.render('Working…');
     try {
+      if (op === 'command') {
+        const {token} = await this.ha.callWS(this.message('confirm', fields));
+        if (epoch !== this.epoch) return;
+        if (!token || before !== this.data || this.page !== 'Locks' || !this.ha.user.is_admin ||
+            this.ha.connected === false || this.connection.connected === false) throw Error();
+        fields = {...fields, token};
+      }
       const result = await this.ha.callWS(this.message(op, fields));
       if (epoch !== this.epoch) return;
       // Directory revisions do not advance for telemetry or registration updates.
       if (result.revision > this.data.revision ||
           (this.data === before && result.revision === before.revision)) this.data = result;
       this.busy = false;
-      this.render(op === 'edit' ? 'Directory saved.' : 'Refresh requested. Check the receipt time.');
+      this.render(op === 'command' ? `Command outcome: ${result.outcome}. Verify the lock before acting again.` :
+        op === 'edit' ? 'Directory saved.' : 'Refresh requested. Check the receipt time.');
     } catch {
       if (epoch === this.epoch) this.subscribe('Request could not be confirmed. Review the latest data before trying again.');
     }
@@ -391,7 +405,9 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     if (this.page === 'Members') {
       members(section, data, data.editable && !this.busy && ((change, warning) =>
         this.send(view, 'edit', {revision:view.revision, change}, warning)));
-    } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls);
+    } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls,
+      !this.busy && data.editable && ((lock, action, label) => this.send(view, 'command',
+        {target:lock.target, action, revision:view.revision}, `${label} ${lockLabel(data, lock)}?`)));
     this.content.replaceChildren(section);
     if (focused) {
       const next = controls.get(focused);

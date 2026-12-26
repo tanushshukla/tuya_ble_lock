@@ -5,11 +5,90 @@ from time import time
 
 import voluptuous as vol
 from homeassistant.auth import EVENT_USER_REMOVED, EVENT_USER_UPDATED
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import websocket_api as ws
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 
+from .confirmation import Confirmations
 from .const import DOMAIN
+
+
+def _human_origin(connection) -> bool:
+    # HA websocket authentication and client flags cannot prove user presence.
+    return False
+
+
+def _permitted_entity(hass, connection, manager, coordinator):
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id('lock', DOMAIN, f'{coordinator.mac}_lock')
+    entity = registry.async_get(entity_id) if entity_id else None
+    if (entity and not entity.disabled and entity.config_entry_id == manager.entry.entry_id
+            and hass.states.get(entity_id) is not None
+            and connection.user.permissions.check_entity(entity_id, POLICY_CONTROL) is True):
+        return entity_id
+    return None
+
+
+def _scope(hass, connection, manager, coordinator, binding):
+    if not binding or _human_origin(connection) is not True:
+        return None
+    account = binding.get('account_stamp')
+    registration = manager.data.device_store.registration(coordinator.mac)
+    entity = _permitted_entity(hass, connection, manager, coordinator)
+    if not account or not registration or binding.get('registration') != registration or not entity:
+        return None
+    return connection.refresh_token_id, account, registration, entity
+
+
+def _snapshot(hass, connection, manager):
+    data = manager.snapshot()
+    for lock in data['locks']:
+        coordinator = manager.resolve(lock['target'])
+        dispatcher = coordinator.dispatcher
+        if data['editable'] and _scope(hass, connection, manager, coordinator, dispatcher.binding()):
+            for action in ('lock', 'unlock'):
+                if dispatcher.eligible(action):
+                    lock['actions'][action] = dict(supported=True, reason=None)
+    return data
+
+
+async def _control(hass, connection, manager, msg, authorize):
+    target, action, revision = msg['target'], msg['action'], msg['revision']
+    args = (connection.user.id, target, action, revision)
+    if 'token' in msg:
+        pending = manager.confirmations.pop(connection, None)
+        connection.subscriptions.pop(manager, None)
+        if not pending or not pending[0].consume(msg['token'], *args):
+            raise ValueError
+    coordinator = manager.resolve(target)
+    dispatcher = coordinator.dispatcher
+
+    def current(binding):
+        authorize()
+        if (manager.resolve(target) is not coordinator or not manager.directory.editable
+                or manager.directory.snapshot()['revision'] != revision):
+            raise ValueError
+        scope = _scope(hass, connection, manager, coordinator, binding)
+        if not scope:
+            raise PermissionError
+        return scope
+
+    scope = current(dispatcher.binding())
+    if 'token' not in msg:
+        if not dispatcher.eligible(action):
+            raise ValueError
+        session = Confirmations()
+        token = session.issue(*args)
+        manager.confirmations[connection] = session, scope
+        connection.subscriptions[manager] = lambda: manager.confirmations.pop(connection, None)
+        return {'token': token}
+    if scope != pending[1]:
+        raise ValueError
+    outcome = await dispatcher.async_request(action, authorize=lambda binding: current(binding) == scope)
+    authorize()
+    return dict(_snapshot(hass, connection, manager), outcome=outcome)
 
 
 def _current(hass, connection, msg, expected=None):
@@ -49,7 +128,7 @@ def _subscribe(hass, connection, msg, manager):
             return
         try:
             _current(hass, connection, msg, manager)
-            connection.send_event(key, manager.snapshot())
+            connection.send_event(key, _snapshot(hass, connection, manager))
         except Exception:
             retire()
 
@@ -77,6 +156,7 @@ def _subscribe(hass, connection, msg, manager):
 async def _handle(hass, connection, msg):
     key = msg['id']
     pending = object()
+    started = False
     try:
         manager = _current(hass, connection, msg)
 
@@ -92,6 +172,11 @@ async def _handle(hass, connection, msg):
         # HA drops all subscriptions on disconnect. The command task itself
         # can outlive that connection while waiting for the directory lock.
         connection.subscriptions[pending] = lambda: None
+        started = True
+        if operation in ('confirm', 'command'):
+            result = await _control(hass, connection, manager, msg, authorize)
+            connection.send_result(key, result)
+            return
         if operation == 'edit':
             await manager.async_edit(msg['revision'], msg['change'], authorize)
         elif operation == 'refresh':
@@ -99,11 +184,13 @@ async def _handle(hass, connection, msg):
             await coordinator.async_request_refresh()
             manager.resolve(msg['target'])
         authorize()
-        connection.send_result(key, manager.snapshot())
+        connection.send_result(key, _snapshot(hass, connection, manager))
     except PermissionError:
-        connection.send_error(key, 'unauthorized', 'Active administrator required')
+        if not started or pending in connection.subscriptions:
+            connection.send_error(key, 'unauthorized', 'Active administrator and permission required')
     except Exception:
-        connection.send_error(key, 'invalid_request', 'Request unavailable or stale')
+        if not started or pending in connection.subscriptions:
+            connection.send_error(key, 'invalid_request', 'Request unavailable or stale')
     finally:
         connection.subscriptions.pop(pending, None)
 
@@ -113,7 +200,9 @@ def register(hass):
     data = hass.data.setdefault(DOMAIN, {})
     if data.get('management_registered'):
         return
+    control = {'target': str, 'action': vol.In(('lock', 'unlock')), 'revision': vol.All(int, vol.Range(min=0))}
     for op, fields in (
+        ('confirm', control), ('command', {**control, 'token': str}),
         ('snapshot', {}), ('subscribe', {}), ('refresh', {'target': str}),
         ('edit', {'revision': int, 'change': dict}),
     ):

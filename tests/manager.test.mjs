@@ -95,6 +95,31 @@ test('navigation, literal labels, zero, missing readings and read-only refresh',
 });
 
 const submit = form => form.onsubmit({preventDefault() {}});
+test('trusted named actions confirm separately and never infer physical state', async () => {
+  const {root,hass,calls,subscriptions} = mount();
+  const lock = {...snapshot.locks[0], name:'Hall', actions:{lock:{supported:true},unlock:{supported:true}}};
+  const data = {...snapshot, locks:[lock]};
+  subscriptions[0].fn(data);
+  hass.callWS = async msg => {
+    calls.push(msg);
+    return msg.type.endsWith('/confirm') ? {token:'once'} : {...data,outcome:'accepted'};
+  };
+  for (const label of ['Lock','Unlock']) {
+    globalThis.window = {confirm(text) { assert.match(text,new RegExp(`${label} Hall.*H01.*a`)); return true; }};
+    await root.button(label).onclick({isTrusted:false});
+    assert.equal(calls.length,0);
+    await root.button(label).onclick({isTrusted:true});
+    const fields = {entry_id:'hub',target:'a',revision:0,action:label.toLowerCase()};
+    assert.deepEqual(calls.splice(0), [{type:'tuya_ble_lock/confirm',...fields},
+      {type:'tuya_ble_lock/command',...fields,token:'once'}]);
+    assert.match(root.textContent,/accepted/);
+    assert.match(root.textContent,/Handle engagement · Unknown/);
+    assert.match(root.textContent,/Door position · Unknown/);
+  }
+  window.confirm = () => false;
+  await root.button('Lock').onclick({isTrusted:true});
+  assert.equal(calls.length,0);
+});
 test('old forms and old subscriptions cannot submit across revisions, disconnect or unload', async () => {
   const {panel, root, calls, events, subscriptions, removed, hass} = mount();
   root.button('Members').onclick();
@@ -122,6 +147,24 @@ test('old forms and old subscriptions cannot submit across revisions, disconnect
   await setImmediate();
   assert.equal(removed(), 2);
   assert.deepEqual(events, {});
+});
+
+test('disconnect while fetching a confirmation cannot send a command', async () => {
+  const {root,hass,calls,subscriptions,events} = mount();
+  const lock = {...snapshot.locks[0], actions:{unlock:{supported:true}}};
+  subscriptions[0].fn({...snapshot,locks:[lock]});
+  globalThis.window = {confirm:() => true};
+  hass.callWS = async msg => { calls.push(msg); events.disconnected(); return {token:'once'}; };
+  await root.button('Unlock').onclick({isTrusted:true});
+  assert.deepEqual(calls.map(m => m.type),['tuya_ble_lock/confirm']);
+  assert.doesNotMatch(root.textContent,/once/);
+});
+
+test('unmapped door values are unknown even with fresh handle evidence', () => {
+  const {root,subscriptions} = mount();
+  subscriptions[0].fn({...snapshot,locks:[{...snapshot.locks[0],handle:true,door:true}]});
+  assert.match(root.textContent,/Handle engagement · Engaged/);
+  assert.match(root.textContent,/Door position · Unknown/);
 });
 
 test('all directory operations use IDs; cancellation and orphan handling', async () => {

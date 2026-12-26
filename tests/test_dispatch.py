@@ -5,12 +5,62 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.tuya_ble_lock.coordinator import TuyaBLELockCoordinator
 from custom_components.tuya_ble_lock.device_profiles import _load_profile_sync
+from custom_components.tuya_ble_lock import authorization, dispatch
 
 MAC = '02:00:00:00:00:01'
+
+
+@pytest.fixture(autouse=True)
+def synthetic_routes(monkeypatch):
+    monkeypatch.setattr(dispatch, '_binding', lambda c: dict(
+        product_id=c.profile['product_id'], account_stamp='fixture', registration=c.mac,
+        grant={'ble': c._session.grants, 'tuya': c._entry.runtime_data.sharing[c.mac].grants}))
+    monkeypatch.setattr(authorization, '_VERIFIERS', {
+        ('0w6ulw3t', action, route): lambda b, a=action, r=route: a in b['grant'][r]
+        for action in ('lock', 'unlock') for route in ('ble', 'tuya')})
+
+
+def confirmed(c, action):
+    return c.dispatcher.async_request(action, authorize=lambda binding: True)
+
+
+def test_timeout_after_handoff():
+    async def run():
+        c, ble, cloud = monitor()
+        fallback = cloud.async_control = AsyncMock()
+        ble.result = TimeoutError()
+        outcome = await confirmed(c, 'lock')
+        assert outcome == 'uncertain' and fallback.await_count == 0
+        assert ble.calls == 1
+    asyncio.run(run())
+
+
+def test_disconnect_before_acknowledgement():
+    async def run():
+        c, ble, cloud = monitor()
+        ble.release.clear()
+        active = asyncio.create_task(confirmed(c, 'unlock'))
+        await asyncio.wait_for(ble.started.wait(), 1)
+        ble.is_connected = ble.authenticated = False
+        ble.release.set()
+        assert await active == 'uncertain'
+        assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
+def test_handoff_rechecks_grant():
+    async def run():
+        c, ble, cloud = monitor()
+        assert c.dispatcher.eligible('unlock')
+        ble.grants.remove('unlock')
+        cloud.grants.remove('unlock')
+        assert await confirmed(c, 'unlock') == 'rejected'
+        assert await c.dispatcher.async_request('lock') == 'rejected'
+        assert ble.calls == cloud.calls == 0
+    asyncio.run(run())
 
 
 class Route:
@@ -67,7 +117,7 @@ def test_cancel_after_handoff():
     async def run():
         c, ble, cloud = monitor()
         ble.release.clear()
-        active = asyncio.create_task(c.dispatcher.async_request('unlock'))
+        active = asyncio.create_task(confirmed(c, 'unlock'))
         await asyncio.wait_for(ble.started.wait(), 1)
         active.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -84,7 +134,7 @@ def test_queued_idle_expiry_during_ble_dispatch(cancel):
         c._reset_idle_timer()
         old = c._idle_timer
         ble.release.clear()
-        active = asyncio.create_task(c.dispatcher.async_request('unlock'))
+        active = asyncio.create_task(confirmed(c, 'unlock'))
         # Fire the deadline now: its task runs after dispatch has taken the lock.
         old._run()
         await asyncio.wait_for(ble.started.wait(), 1)
@@ -121,7 +171,7 @@ def test_idle_expiry_during_shutdown():
         c._reset_idle_timer()
         old = c._idle_timer
         ble.release.clear()
-        active = asyncio.create_task(c.async_lock())
+        active = asyncio.create_task(confirmed(c, 'lock'))
         old._run()
         await asyncio.wait_for(ble.started.wait(), 1)
         shutdown = asyncio.create_task(c.async_shutdown())
@@ -139,7 +189,7 @@ def test_timeout_after_send(failure):
     async def run():
         c, ble, cloud = monitor()
         ble.result = failure
-        assert await c.dispatcher.async_request('lock') == 'uncertain'
+        assert await confirmed(c, 'lock') == 'uncertain'
         assert (ble.calls, cloud.calls) == (1, 0)
     asyncio.run(run())
 
@@ -150,14 +200,13 @@ def test_cloud_preselected():
         ble.authenticated = False
         c._reset_idle_timer()
         deadline = c._idle_timer
-        await c.async_unlock()
+        assert await confirmed(c, 'unlock') == 'accepted'
         assert c._idle_timer is deadline and not deadline.cancelled()
         assert (ble.calls, cloud.calls) == (0, 1)
         assert cloud.actions == ['unlock']
         cloud.available = False
-        with pytest.raises(HomeAssistantError):
-            await c.async_lock()
-        assert await c.dispatcher.async_request('toggle') == 'rejected'
+        assert await confirmed(c, 'lock') == 'rejected'
+        assert await confirmed(c, 'toggle') == 'rejected'
         assert (ble.calls, cloud.calls) == (0, 1)
         await c.async_shutdown()
     asyncio.run(run())
@@ -167,15 +216,15 @@ def test_busy_rejected():
     async def run():
         c, ble, cloud = monitor()
         ble.release.clear()
-        active = asyncio.create_task(c.async_lock())
+        active = asyncio.create_task(confirmed(c, 'lock'))
         await asyncio.wait_for(ble.started.wait(), 1)
-        assert await asyncio.wait_for(c.dispatcher.async_request('unlock'), 1) == 'rejected'
+        assert await asyncio.wait_for(confirmed(c, 'unlock'), 1) == 'rejected'
         shutdown = asyncio.create_task(c.async_shutdown())
         await asyncio.sleep(0)
         assert not shutdown.done()
         ble.release.set()
         await asyncio.gather(active, shutdown)
-        assert await c.dispatcher.async_request('unlock') == 'rejected'
+        assert await confirmed(c, 'unlock') == 'rejected'
         assert (ble.calls, cloud.calls) == (1, 0)
     asyncio.run(run())
 
@@ -184,7 +233,7 @@ def test_no_replay_after_restart():
     async def run():
         c, ble, cloud = monitor()
         ble.result = TimeoutError()
-        assert await c.dispatcher.async_request('unlock') == 'uncertain'
+        assert await confirmed(c, 'unlock') == 'uncertain'
         await c.async_shutdown()
         fresh, local, remote = monitor()
         await fresh.async_one_shot_status()
@@ -198,9 +247,9 @@ def test_two_locks_isolated():
         c, ble, cloud = monitor()
         other, local, remote = monitor('02:00:00:00:00:02')
         ble.release.clear()
-        active = asyncio.create_task(c.async_lock())
+        active = asyncio.create_task(confirmed(c, 'lock'))
         await asyncio.wait_for(ble.started.wait(), 1)
-        await asyncio.wait_for(other.async_unlock(), 1)
+        await asyncio.wait_for(confirmed(other, 'unlock'), 1)
         ble.release.set()
         await active
         assert (ble.actions, local.actions) == (['lock'], ['unlock'])

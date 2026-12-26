@@ -13,11 +13,14 @@ from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api.commands import handle_unsubscribe_events
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from test_cloud_monitor import setup as cloud_setup
 from test_upgrade import BETA, MAC, installation
 
 from custom_components.tuya_ble_lock import DOMAIN, DeviceStore, Directory, DirectoryStore
 from custom_components.tuya_ble_lock.management import Management
+from custom_components.tuya_ble_lock import authorization, dispatch, management_ws
+from test_dispatch import Route
 from custom_components.tuya_ble_lock.management_ws import register
 from custom_components.tuya_ble_lock.observations import Evidence, Observation
 
@@ -53,6 +56,90 @@ def offline(test):
     def run(**kwargs):
         asyncio.run(test(**kwargs))
     return run
+
+
+@offline
+async def test_replay(tmp_path, monkeypatch):
+    await exercise_command(tmp_path, 'replay', monkeypatch)
+
+
+@offline
+async def test_account_swap(tmp_path, monkeypatch):
+    await exercise_command(tmp_path, 'account_swap', monkeypatch)
+
+
+@pytest.mark.parametrize('scenario', ['reload', 'revision', 'permission', 'origin', 'revoked', 'disconnect'])
+@offline
+async def test_confirmed_command(tmp_path, scenario, monkeypatch):
+    await exercise_command(tmp_path, scenario, monkeypatch)
+
+
+async def exercise_command(tmp_path, scenario, monkeypatch):
+    async with installation(tmp_path) as (hass, entry, *_):
+        conn = await connection(hass)
+        manager = entry.runtime_data.management
+        target = manager.snapshot()['locks'][0]['target']
+        c = manager.resolve(target)
+        route = Route('ble')
+        monkeypatch.setattr(c, '_session', route)
+        binding = dict(product_id=BETA['product_id'], registration=entry.runtime_data.device_store.registration(MAC),
+                       account_stamp='original', grant=True)
+        monkeypatch.setattr(dispatch, '_binding', lambda _: binding.copy())
+        monkeypatch.setattr(authorization, '_VERIFIERS', {(BETA['product_id'], 'lock', 'ble'): lambda b: True})
+        fields = dict(target=target, action='lock', revision=0)
+        request(hass, entry, conn, 'confirm', **fields)
+        assert not conn.sent[-1]['success']
+        origin = Mock(return_value=True)
+        monkeypatch.setattr(management_ws, '_human_origin', origin)
+        request(hass, entry, conn, 'confirm', **fields)
+        assert not conn.sent[-1]['success']  # no permission target
+        registry = er.async_get(hass)
+        entity = registry.async_get_or_create('lock', DOMAIN, f'{MAC}_lock', config_entry=entry)
+        hass.states.async_set(entity.entity_id, 'unknown')
+        permission = Mock(return_value=True)
+        monkeypatch.setattr(type(conn.user.permissions), 'check_entity', permission)
+        request(hass, entry, conn, 'snapshot')
+        actions = conn.sent[-1]['result']['locks'][0]['actions']
+        assert actions['lock']['supported'] and not actions['unlock']['supported']
+        permission.assert_called_with(entity.entity_id, 'control')
+        request(hass, entry, conn, 'confirm', **fields)
+        token = conn.sent[-1]['result']['token']
+        other = Connection(hass, conn.user, hass.auth.async_get_refresh_token(conn.refresh_token_id))
+        request(hass, entry, other, 'command', token=token, **fields)
+        assert not other.sent[-1]['success'] and route.calls == 0
+        if scenario == 'account_swap':
+            binding['account_stamp'] = 'replacement'
+        elif scenario == 'reload':
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        elif scenario == 'revision':
+            await manager.directory.async_apply(0, dict(op='create', name='Jo'))
+        elif scenario == 'permission':
+            permission.return_value = False
+        elif scenario == 'origin':
+            origin.return_value = False
+        elif scenario == 'revoked':
+            conn.user.groups = []
+        elif scenario == 'disconnect':
+            route.release.clear()
+            request(hass, entry, conn, 'command', token=token, **fields)
+            await asyncio.wait_for(route.started.wait(), 1)
+            conn.async_handle_close()
+            route.release.set()
+            await hass.async_block_till_done(wait_background_tasks=True)
+            assert route.calls == 1 and c.state['command_outcome'] == 'uncertain'
+            other.async_handle_close()
+            return
+        request(hass, entry, conn, 'command', token=token, **fields)
+        await hass.async_block_till_done()
+        if scenario == 'replay':
+            assert conn.sent[-1]['result']['outcome'] == 'accepted'
+            request(hass, entry, conn, 'command', token=token, **fields)
+            assert route.calls == 1
+        else:
+            assert route.calls == 0
+        assert not conn.sent[-1]['success']
+        other.async_handle_close()
+        conn.async_handle_close()
 
 
 @offline

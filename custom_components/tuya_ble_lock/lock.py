@@ -19,7 +19,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from homeassistant.components.lock import LockEntity
-from homeassistant.core import callback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .entity import TuyaBLELockEntity
@@ -38,33 +37,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = []
     for mac, coordinator in data.coordinators.items():
         if coordinator.profile.get('monitor_only'):
-            if (coordinator.profile.get('product_id') == '0w6ulw3t'
-                    and getattr(coordinator, 'dispatcher', None) is not None):
-                _register_when_ready(coordinator, entry, async_add_entities)
+            # Neither product has a verified current-state contract.
             continue
         entities.append(TuyaBLELock(coordinator, entry))
     if entities:
         async_add_entities(entities)
-
-
-def _register_when_ready(coordinator, entry, async_add_entities):
-    """Authentication can finish after platform setup."""
-    @callback
-    def detach():
-        nonlocal remove
-        if remove is not None:
-            remove()
-            remove = None
-
-    @callback
-    def check_routes():
-        if remove and all(coordinator.dispatcher.eligible(action) for action in ('lock', 'unlock')):
-            detach()
-            async_add_entities([B208Lock(coordinator, entry)])
-
-    remove = coordinator.async_add_listener(check_routes)
-    entry.async_on_unload(detach)
-    check_routes()
 
 
 class B208Lock(TuyaBLELockEntity, LockEntity):

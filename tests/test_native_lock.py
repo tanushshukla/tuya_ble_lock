@@ -15,7 +15,8 @@ from homeassistant.helpers import entity_registry as er
 from custom_components import tuya_ble_lock as hub
 from custom_components.tuya_ble_lock.capabilities import Capabilities
 from custom_components.tuya_ble_lock.observations import Evidence, Observation
-from test_dispatch import MAC, Route
+from test_dispatch import MAC, Route, confirmed, synthetic_routes
+from custom_components.tuya_ble_lock.lock import B208Lock
 
 DOMAIN = hub.DOMAIN
 
@@ -64,88 +65,38 @@ def lock_id(hass):
     return er.async_get(hass).async_get_entity_id('lock', DOMAIN, f'{MAC}_lock')
 
 
-def test_native_services(tmp_path):
-    async def run():
-        async with installation(tmp_path) as (hass, entry, ble, cloud):
-            entity_id = lock_id(hass)
-            assert entity_id
-            c = entry.runtime_data.coordinators[MAC]
-
-            async def request(action):
-                await hass.services.async_call('lock', action, {'entity_id': entity_id}, blocking=True)
-
-            await request('lock')
-            state = hass.states.get(entity_id)
-            assert state.state == 'unknown'
-            cloud.grants.add('unlock')
-            ble.grants.remove('unlock')
-            await request('unlock')
-            assert (ble.actions, cloud.actions) == (['lock'], ['unlock'])
-            assert hass.states.get(entity_id).state == 'unknown'
-            cloud.result = TimeoutError('sensitive')
-            with pytest.raises(HomeAssistantError, match='uncertain'):
-                await request('unlock')
-            ble.result = False
-            with pytest.raises(HomeAssistantError, match='rejected'):
-                await request('lock')
-            assert (ble.calls, cloud.calls) == (2, 2)
-            c.evidence = Evidence(MAC, timedelta(seconds=10))
-            stamp = datetime.now(UTC)
-            c._accept_observation(Observation(MAC, 'ble', 'mechanism', True, stamp, stamp))
-            assert hass.states.get(entity_id).state == 'locked'
-            with (patch('custom_components.tuya_ble_lock.lock.datetime') as clock,
-                  patch('custom_components.tuya_ble_lock.coordinator.datetime') as timer):
-                timer.now.return_value = clock.now.return_value = stamp + timedelta(seconds=11)
-                c._refresh_physical_state()
-                assert hass.states.get(entity_id).state == 'unknown'
-            ble.authenticated = cloud.available = False
-            c.async_update_listeners()
-            state = hass.states.get(entity_id)
-            assert state.state == 'unavailable'
-            ble.authenticated = cloud.available = True
-            assert await hass.config_entries.async_reload(entry.entry_id)
-            assert lock_id(hass) == entity_id
-            assert hass.states.get(entity_id).state == 'unknown'
-            assert (ble.calls, cloud.calls) == (2, 2)
-        assert hass.states.get(entity_id).state == 'unavailable'
-    asyncio.run(run())
-
-
-def test_missing_direction_and_late_availability(tmp_path):
+def test_unattended_service(tmp_path, synthetic_routes):
     async def run():
         async with installation(tmp_path, grants=['lock']) as (hass, entry, ble, cloud):
+            c = entry.runtime_data.coordinators[MAC]
             assert lock_id(hass) is None
             ble.grants.add('unlock')
-            c = entry.runtime_data.coordinators[MAC]
-            c.async_update_listeners()
             c.async_update_listeners()
             await hass.async_block_till_done()
-            assert lock_id(hass)
-            assert (ble.calls, cloud.calls) == (0, 0)
+            assert lock_id(hass) is None
+            entity = B208Lock(c, entry)
+            for service in (entity.async_lock, entity.async_unlock, c.async_lock, c.async_unlock):
+                with pytest.raises(HomeAssistantError, match='rejected'):
+                    await service()
+            assert ble.calls == cloud.calls == 0
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            assert lock_id(hass) is None
     asyncio.run(run())
 
 
-def test_service_overlap_and_route_loss(tmp_path):
+def test_stale_after_acceptance(tmp_path, synthetic_routes):
     async def run():
         async with installation(tmp_path) as (hass, entry, ble, cloud):
-            target = {'entity_id': lock_id(hass)}
-            cloud.grants.update(('lock', 'unlock'))
-            ble.release.clear()
-            active = asyncio.create_task(hass.services.async_call(
-                'lock', 'lock', target, blocking=True))
-            await asyncio.wait_for(ble.started.wait(), 1)
-            try:
-                with pytest.raises(HomeAssistantError, match='rejected'):
-                    await asyncio.wait_for(hass.services.async_call(
-                        'lock', 'unlock', target, blocking=True), 1)
-            finally:
-                ble.release.set()
-                await active
-            cloud.grants.clear()
-            ble.grants.discard('unlock')
-            with pytest.raises(HomeAssistantError, match='rejected'):
-                await hass.services.async_call('lock', 'unlock', target, blocking=True)
-            assert (ble.calls, cloud.calls) == (1, 0)
+            c = entry.runtime_data.coordinators[MAC]
+            entity = B208Lock(c, entry)
+            c.evidence = Evidence(MAC, timedelta(seconds=10))
+            stamp = datetime.now(UTC) - timedelta(seconds=11)
+            c.evidence.accept(Observation(MAC, 'ble', 'mechanism', True, stamp, stamp))
+            assert await confirmed(c, 'unlock') == 'accepted'
+            assert entity.is_locked is None
+            now = datetime.now(UTC)
+            c.evidence.accept(Observation(MAC, 'ble', 'mechanism', False, stamp, now))
+            assert entity.is_locked is None
     asyncio.run(run())
 
 
