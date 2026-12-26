@@ -216,6 +216,10 @@ function locks(section, page, data, refresh, controls, command) {
           el('p', `Monitoring only · ${lock.actions.lock?.reason ?? 'Device controls unavailable'}`));
       }
     } else if (page === 'Credentials') {
+      card.append(el('h4', 'Device verification pending'),
+        el('p', `In Smart Life, select ${lockLabel(data, lock)} (${lock.model}). Check the lock and member before adding or removing a credential.`),
+        el('p', 'For enrollment, follow the device prompts. Enter a PIN or scan a finger only at the lock. Never enter secrets in this panel.'),
+        el('p', 'For removal, check the exact credential in Smart Life. Confirm the result there before relying on it. Unlinking a member here leaves device access unchanged.'));
       for (const kind of ['Fingerprint', 'PIN']) card.append(el('h4', `${kind} slots · Unknown`, 'detail'),
         el('small', 'Source unavailable · No device verification'));
       const names = data.members.filter(m => data.assignments.some(a => !a.orphaned && a.target === lock.target && a.member_id === m.member_id));

@@ -95,6 +95,19 @@ test('navigation, literal labels, zero, missing readings and read-only refresh',
 });
 
 const submit = form => form.onsubmit({preventDefault() {}});
+test('enrollment guidance separates local intent and asks for no secrets', () => {
+  const {root, subscriptions, calls} = mount();
+  subscriptions[0].fn({...snapshot, members:[{member_id:'m',name:'Jo'}],
+    assignments:[{member_id:'m',target:'a'}]});
+  root.button('Credentials').onclick();
+  assert.match(root.textContent, /Smart Life/);
+  assert.match(root.textContent, /at the lock/);
+  assert.match(root.textContent, /verification pending/i);
+  assert.match(root.textContent, /Intended members: Jo/);
+  assert.equal(root.all('input').length, 0);
+  for (const action of ['Read slots','Enroll','Revoke']) assert.equal(root.button(action).disabled, true);
+  assert.deepEqual(calls, []);
+});
 test('trusted named actions confirm separately and never infer physical state', async () => {
   const {root,hass,calls,subscriptions} = mount();
   const lock = {...snapshot.locks[0], name:'Hall', actions:{lock:{supported:true},unlock:{supported:true}}};

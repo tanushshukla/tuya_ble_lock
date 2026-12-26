@@ -205,6 +205,16 @@ class Directory:
     def snapshot(self) -> dict:
         return deepcopy(self._data)
 
+    def assignment(self, revision, target, assignment_id):
+        """Only committed local intent can anchor a separate credential proof."""
+        if (not self.editable or self._lock.locked() or type(revision) is not int
+                or revision != self._data['revision'] or not self.is_registered(target)):
+            raise ValueError('Directory unavailable or stale revision')
+        for row in self._data['assignments']:
+            if row['target'] == target and row['assignment_id'] == assignment_id:
+                return row.copy()
+        raise ValueError('Unknown assignment')
+
     async def async_apply(self, revision: int, change: dict, *, check=None) -> dict:
         async with self._lock:
             if check:

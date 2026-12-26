@@ -9,10 +9,12 @@ from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components import websocket_api as ws
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from .confirmation import Confirmations
 from .const import DOMAIN
+from .credentials import CredentialChanges
 
 
 def _human_origin(connection) -> bool:
@@ -56,11 +58,13 @@ def _snapshot(hass, connection, manager):
 
 async def _control(hass, connection, manager, msg, authorize):
     target, action, revision = msg['target'], msg['action'], msg['revision']
-    args = (connection.user.id, target, action, revision)
+    assignment_id = msg.get('assignment_id')
+    args = (connection.user.id, target, action, revision, assignment_id)
+    pending = None
     if 'token' in msg:
         pending = manager.confirmations.pop(connection, None)
         connection.subscriptions.pop(manager, None)
-        if not pending or not pending[0].consume(msg['token'], *args):
+        if not pending or (assignment_id is None and not pending[0].consume(msg['token'], *args)):
             raise ValueError
     coordinator = manager.resolve(target)
     dispatcher = coordinator.dispatcher
@@ -75,18 +79,28 @@ async def _control(hass, connection, manager, msg, authorize):
             raise PermissionError
         return scope
 
-    scope = current(dispatcher.binding())
+    changes = None
+    if assignment_id is not None:
+        changes = CredentialChanges(coordinator, manager.directory, revision, current, connection.user.id, pending)
     if 'token' not in msg:
-        if not dispatcher.eligible(action):
-            raise ValueError
+        if changes:
+            scope = changes.resolve(target, assignment_id, action)
+        else:
+            scope = current(dispatcher.binding())
+            if not dispatcher.eligible(action):
+                raise ValueError
         session = Confirmations()
         token = session.issue(*args)
         manager.confirmations[connection] = session, scope
         connection.subscriptions[manager] = lambda: manager.confirmations.pop(connection, None)
         return {'token': token}
-    if scope != pending[1]:
-        raise ValueError
-    outcome = await dispatcher.async_request(action, authorize=lambda binding: current(binding) == scope)
+    if changes:
+        outcome = await changes.async_change(target, assignment_id, action, msg['token'])
+    else:
+        scope = current(dispatcher.binding())
+        if scope != pending[1]:
+            raise ValueError
+        outcome = await dispatcher.async_request(action, authorize=lambda binding: current(binding) == scope)
     authorize()
     return dict(_snapshot(hass, connection, manager), outcome=outcome)
 
@@ -173,7 +187,7 @@ async def _handle(hass, connection, msg):
         # can outlive that connection while waiting for the directory lock.
         connection.subscriptions[pending] = lambda: None
         started = True
-        if operation in ('confirm', 'command'):
+        if operation in ('confirm', 'command', 'credential_confirm', 'credential_change'):
             result = await _control(hass, connection, manager, msg, authorize)
             connection.send_result(key, result)
             return
@@ -195,13 +209,27 @@ async def _handle(hass, connection, msg):
         connection.subscriptions.pop(pending, None)
 
 
+def _private_schema(schema):
+    def validate(msg):
+        try:
+            return schema(msg)
+        except vol.Invalid:
+            # HA humanizes schema errors with the rejected value in replies and logs.
+            raise HomeAssistantError('Invalid management request') from None
+
+    return vol.Schema(validate)
+
+
 @callback
 def register(hass):
     data = hass.data.setdefault(DOMAIN, {})
     if data.get('management_registered'):
         return
     control = {'target': str, 'action': vol.In(('lock', 'unlock')), 'revision': vol.All(int, vol.Range(min=0))}
+    credential = {**control, 'assignment_id': str,
+                  'action': vol.In(('enroll_fingerprint', 'remove_fingerprint', 'enroll_pin', 'remove_pin'))}
     for op, fields in (
+        ('credential_confirm', credential), ('credential_change', {**credential, 'token': str}),
         ('confirm', control), ('command', {**control, 'token': str}),
         ('snapshot', {}), ('subscribe', {}), ('refresh', {'target': str}),
         ('edit', {'revision': int, 'change': dict}),
@@ -211,5 +239,5 @@ def register(hass):
             vol.Required('type'): command, vol.Required('entry_id'): str,
             **{vol.Required(k): v for k, v in fields.items()},
         })
-        ws.async_register_command(hass, command, _handle, schema)
+        ws.async_register_command(hass, command, _handle, _private_schema(schema))
     data['management_registered'] = True

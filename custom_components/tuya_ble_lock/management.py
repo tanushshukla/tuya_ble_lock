@@ -143,6 +143,8 @@ class Management:
         live = {lock['target'] for lock in locks}
         for assignment in result['assignments']:
             assignment['orphaned'] = assignment['target'] not in live
+            # Local intent is never promoted by a command or history report.
+            assignment['verified'] = False
         return dict(result, editable=self.directory.editable, locks=locks, activity=activity)
 
     def subscribe(self, update, retire):
