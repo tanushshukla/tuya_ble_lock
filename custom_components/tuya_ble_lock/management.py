@@ -1,6 +1,8 @@
 """Private, read-only projections of the hub and local household edits."""
 
 from datetime import datetime
+import re
+from unicodedata import normalize
 
 from .cloud_api import HISTORY_CODES
 from .device_profiles import H01, MONITOR_PRODUCTS
@@ -10,16 +12,28 @@ _FAILURES = ('discovery', 'identity', 'connect', 'characteristics', 'subscribe',
              'reauthentication', 'disconnect', 'security v2 required', 'security v2 credentials', 'other')
 
 
+def _compact(value):
+    return re.sub(r'[\s:.\-_]', '', normalize('NFKC', value).casefold())
+
+
 def _display_name(coordinator, model):
     name = coordinator.device_name
     if not isinstance(name, str) or not name.strip() or not name.isprintable():
         return model
     record = coordinator.device_data
-    private = [coordinator.mac, coordinator.mac.replace(':', ''),
+    private = [coordinator.mac,
                *(record.get(k) for k in ('uuid', 'virtual_id', 'device_id', 'login_key',
-                                         'auth_key', 'product_id', 'tuya_entry_id'))]
-    if any(isinstance(v, str) and v and v.lower() in name.lower() for v in private):
-        return model
+                                          'auth_key', 'product_id', 'tuya_entry_id'))]
+    for key in ('virtual_id', 'login_key', 'auth_key'):
+        try:
+            raw = bytes.fromhex(record.get(key, '')).rstrip(b'\0')
+            private.extend((raw.hex(), raw.decode('utf-8', errors='replace')))
+        except (ValueError, TypeError):
+            continue
+    compact = _compact(name)
+    for value in private:
+        if isinstance(value, str) and value and _compact(value) in compact:
+            return model
     return name
 
 

@@ -7,6 +7,8 @@ This is separate from the config entry which stores cloud account credentials.
 
 from __future__ import annotations
 
+import asyncio
+from copy import deepcopy
 from hashlib import sha256
 import json
 import re
@@ -16,6 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, STORAGE_KEY_DEVICES, STORAGE_VERSION
+from .directory import DirectoryStore
 
 _IDENTITY = ('uuid', 'virtual_id', 'product_id', 'device_id', 'tuya_entry_id', 'address',
              'category', 'login_key', 'auth_key')
@@ -27,18 +30,15 @@ class DeviceStore:
         self._data: dict = {}
         # Config flows use a different DeviceStore from the running hub. Retire
         # stale in-memory registrations immediately, even before HA reloads.
-        self._changes = hass.data.setdefault(DOMAIN, {}).setdefault('registration_changes', {})
+        domain = hass.data.setdefault(DOMAIN, {})
+        self._changes = domain.setdefault('registration_changes', {})
+        self._lock = domain.setdefault('device_store_lock', asyncio.Lock())
         self._loaded = {}
 
     async def async_load(self) -> None:
-        self._loaded = self._changes.copy()
-        self._data = await self._store.async_load() or {"devices": {}}
-
-    def _changed(self, mac):
-        self._loaded[mac] = self._changes[mac] = object()
-
-    async def async_save(self) -> None:
-        await self._store.async_save(self._data)
+        async with self._lock:
+            self._data = await self._store.async_load() or {"devices": {}}
+            self._loaded = self._changes.copy()
 
     @property
     def devices(self) -> dict[str, dict]:
@@ -71,22 +71,55 @@ class DeviceStore:
         return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     async def async_add_device(self, mac: str, device_data: dict) -> None:
-        self._changed(mac.upper())
-        self._data.setdefault('generations', {})[mac.upper()] = uuid4().hex
-        self._data.setdefault("devices", {})[mac.upper()] = device_data
-        await self.async_save()
+        await self._mutate(mac.upper(), deepcopy(device_data))
 
     async def async_update_device(self, mac: str, **kwargs) -> None:
-        dev = self.devices.get(mac.upper())
-        if dev:
-            if any(k in kwargs and kwargs[k] != dev.get(k) for k in _IDENTITY):
-                self._changed(mac.upper())
-                self._data.setdefault('generations', {})[mac.upper()] = uuid4().hex
-            dev.update(kwargs)
-            await self.async_save()
+        await self._mutate(mac.upper(), kwargs, update=True)
 
     async def async_remove_device(self, mac: str) -> None:
-        self._changed(mac.upper())
-        self._data.get('generations', {}).pop(mac.upper(), None)
-        self._data.get("devices", {}).pop(mac.upper(), None)
-        await self.async_save()
+        await self._mutate(mac.upper(), None)
+
+    async def _mutate(self, mac, record, *, update=False):
+        """Compare this address against disk, merging unrelated writers under one HA lock."""
+        async with self._lock:
+            # Use the same checked atomic v1 adapter as the private directory.
+            store = DirectoryStore(self._store.hass, STORAGE_KEY_DEVICES)
+            latest = await store.async_load()
+            if latest is None:
+                latest = {'devices': {}}
+            devices = latest['devices']
+            generations = latest.setdefault('generations', {})
+            previous = devices.get(mac)
+            if (self._loaded.get(mac) is not self._changes.get(mac)
+                    or previous != self.devices.get(mac)
+                    or generations.get(mac) != self._data.get('generations', {}).get(mac)):
+                raise ValueError('Stale device registration')
+            if update:
+                if previous is None:
+                    return
+                record = {**previous, **record}
+            rotate = not update or any(previous.get(k) != record.get(k) for k in _IDENTITY)
+            if record is None:
+                devices.pop(mac, None)
+                generations.pop(mac, None)
+            else:
+                devices[mac] = record
+                if rotate:
+                    generations[mac] = uuid4().hex
+            if rotate:
+                # Keep all loaded copies stale on uncertain write or cancellation.
+                self._changes[mac] = object()
+            await store.async_save(latest)
+            # Preserve the exact record objects held by existing coordinators.
+            if record is None:
+                self.devices.pop(mac, None)
+                self._data.get('generations', {}).pop(mac, None)
+            else:
+                if update:
+                    self.devices[mac].update(record)
+                else:
+                    self.devices[mac] = record
+                if rotate:
+                    self._data.setdefault('generations', {})[mac] = generations[mac]
+            if rotate:
+                self._loaded[mac] = self._changes[mac]

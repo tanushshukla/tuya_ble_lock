@@ -8,9 +8,10 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-import probatio
-from homeassistant.auth import EVENT_USER_UPDATED
+from homeassistant.auth import EVENT_USER_UPDATED, auth_manager_from_config
+from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.components import websocket_api
+from homeassistant.components.websocket_api.commands import handle_unsubscribe_events
 from homeassistant.core import HomeAssistant
 from test_cloud_monitor import setup as cloud_setup
 from test_upgrade import BETA, MAC, installation
@@ -21,16 +22,30 @@ from custom_components.tuya_ble_lock.management_ws import register
 from custom_components.tuya_ble_lock.observations import Evidence, Observation
 
 
-def connection():
-    return NS(user=NS(id='admin', is_active=True, is_admin=True), subscriptions={}, sent=[],
-              send_result=Mock(), send_error=Mock())
+class Connection(websocket_api.ActiveConnection):
+    """Capture serialized replies after HA checks message order and revocation."""
+
+    def __init__(self, hass, user, token):
+        self.sent = []
+        super().__init__(Mock(), hass, self.capture, user, token, None,
+                         lambda: hass.loop.call_soon(self.async_handle_close))
+        self.subscriptions['auth'] = hass.auth.async_register_revoke_token_callback(
+            token.id, self.async_auth_revoked)
+
+    def capture(self, message):
+        self.sent.append(message if isinstance(message, dict) else json.loads(message))
+
+
+async def connection(hass):
+    hass.auth = await auth_manager_from_config(hass, [], [])
+    user = await hass.auth.async_create_system_user('Fixture', group_ids=[GROUP_ID_ADMIN])
+    token = await hass.auth.async_create_refresh_token(user)
+    websocket_api.async_register_command(hass, handle_unsubscribe_events)
+    return Connection(hass, user, token)
 
 
 def request(hass, entry, conn, op, **fields):
-    command = f'{DOMAIN}/{op}'
-    handler, schema = hass.data[websocket_api.DOMAIN][command]
-    msg = schema(dict(id=1, type=command, entry_id=entry.entry_id, **fields))
-    handler(hass, conn, msg)
+    conn.async_handle(dict(id=conn.last_id + 1, type=f'{DOMAIN}/{op}', entry_id=entry.entry_id, **fields))
 
 
 def offline(test):
@@ -43,52 +58,81 @@ def offline(test):
 @offline
 async def test_admin_revoked(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
-        conn = connection()
+        conn = await connection(hass)
         sent = conn.sent
-        conn.send_event = lambda _, event: sent.append(event)
         request(hass, entry, conn, 'subscribe')
-        assert sent and conn.subscriptions
+        assert sent[-1]['type'] == 'event' and 1 in conn.subscriptions
         sent.clear()
-        conn.user.is_admin = False
+        conn.user.groups = []
         entry.runtime_data.coordinators[MAC].async_update_listeners()
         assert sent == []
-        assert not conn.subscriptions
+        assert set(conn.subscriptions) == {'auth'}
         request(hass, entry, conn, 'snapshot')
-        conn.send_error.assert_called_once()
+        assert sent[-1]['error']['code'] == 'unauthorized'
+        conn.async_handle_close()
 
 
 @offline
 async def test_deactivation_without_updates(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
-        conn = connection()
-        conn.send_event = Mock()
+        conn = await connection(hass)
         request(hass, entry, conn, 'subscribe')
         conn.user.is_active = False
         hass.bus.async_fire(EVENT_USER_UPDATED, {'user_id': conn.user.id})
         await hass.async_block_till_done()
-        assert not conn.subscriptions
-        conn.send_event.assert_called_once()
+        assert set(conn.subscriptions) == {'auth'}
+        assert len(conn.sent) == 2
+        conn.async_handle_close()
 
 
 @offline
 async def test_revoked_while_queued(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
         data = entry.runtime_data
-        conn = connection()
+        conn = await connection(hass)
+        groups = conn.user.groups
         async with data.directory._lock:
             request(hass, entry, conn, 'edit', revision=0, change=dict(op='create', name='Kim'))
-            conn.user.is_admin = False
+            conn.user.groups = []
         await hass.async_block_till_done(wait_background_tasks=True)
         assert data.directory.snapshot()['revision'] == 0
-        conn.user.is_admin = True
+        conn.user.groups = groups
         target = data.management.snapshot()['locks'][0]['target']
-        refresh = AsyncMock(side_effect=lambda: setattr(conn.user, 'is_admin', False))
+        refresh = AsyncMock(side_effect=lambda: setattr(conn.user, 'groups', []))
         with patch.object(data.coordinators[MAC], 'async_request_refresh', refresh):
             request(hass, entry, conn, 'refresh', target=target)
             await hass.async_block_till_done(wait_background_tasks=True)
         refresh.assert_awaited_once_with()
-        assert conn.send_error.call_count == 2
-        conn.send_result.assert_not_called()
+        assert [m['success'] for m in conn.sent] == [False, False]
+        conn.async_handle_close()
+
+
+@pytest.mark.parametrize('reason', ['token', 'user', 'disconnect', 'token_without_close'])
+@offline
+async def test_queued_connection_loss(tmp_path, reason):
+    async with installation(tmp_path) as (hass, entry, *_):
+        conn = await connection(hass)
+        data = entry.runtime_data
+        request(hass, entry, conn, 'subscribe')
+        assert 1 in conn.subscriptions
+        async with data.directory._lock:
+            request(hass, entry, conn, 'edit', revision=0, change=dict(op='create', name='Kim'))
+            assert data.directory._lock._waiters
+            if reason == 'disconnect':
+                conn.async_handle_close()
+            elif reason == 'user':
+                await hass.auth.async_remove_user(conn.user)
+            else:
+                if reason == 'token_without_close':
+                    conn.subscriptions.pop('auth')()
+                hass.auth.async_remove_refresh_token(hass.auth.async_get_refresh_token(conn.refresh_token_id))
+            assert conn.user.is_admin and conn.user.is_active
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert data.directory.snapshot()['revision'] == 0
+        assert not conn.subscriptions and not data.management._subscriptions
+        assert not any(m['type'] == 'event' for m in conn.sent[2:])
+        if reason == 'token_without_close':
+            conn.async_handle_close()
 
 
 @offline
@@ -101,8 +145,7 @@ async def test_ambiguous_identity(tmp_path):
 @offline
 async def test_unload(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
-        conn = connection()
-        conn.send_event = Mock()
+        conn = await connection(hass)
         listeners = []
 
         def listen(fn):
@@ -115,11 +158,16 @@ async def test_unload(tmp_path):
         with patch.object(entry.runtime_data.coordinators[MAC], 'async_add_listener', listen):
             request(hass, entry, conn, 'subscribe')
             assert listeners
-            conn.subscriptions.pop(1)()
+            conn.async_handle(dict(id=2, type='unsubscribe_events', subscription=1))
+            assert conn.sent[-1]['success']
             assert listeners == []
             request(hass, entry, conn, 'subscribe')
             assert await hass.config_entries.async_reload(entry.entry_id)
-        assert listeners == [] and not conn.subscriptions
+        assert listeners == [] and set(conn.subscriptions) == {'auth'}
+        request(hass, entry, conn, 'subscribe')
+        assert conn.sent[-1]['id'] == 4 and conn.sent[-1]['type'] == 'event'
+        conn.async_handle_close()
+        assert not conn.subscriptions and not entry.runtime_data.management._subscriptions
         register(hass)
         assert handlers == hass.data[websocket_api.DOMAIN]
         with pytest.raises(ValueError):
@@ -149,6 +197,111 @@ async def test_private_snapshot(tmp_path):
         assert not lock['actions']['lock']['supported'] and not lock['actions']['unlock']['supported']
 
 
+@pytest.mark.parametrize('name', ['Front OFFLINE', MAC.replace(':', '-'), 'Lock 0200.0000.0006',
+                                  'Lock ' + b'offline'.hex(), 'sample lock'])
+@offline
+async def test_private_aliases(tmp_path, name):
+    async with installation(tmp_path, record=dict(BETA, name=name)) as (_, entry, *_):
+        lock, = entry.runtime_data.management.snapshot()['locks']
+        assert lock['name'] == lock['model']
+
+
+@pytest.mark.parametrize('failure', ['retirement', 'all_writes', 'lost_memory'])
+@offline
+async def test_failed_retirement(tmp_path, failure):
+    async with installation(tmp_path) as (hass, entry, *_):
+        data = entry.runtime_data
+        target = data.management.snapshot()['locks'][0]['target']
+        member, = (await data.directory.async_apply(0, dict(op='create', name='Jo')))['members']
+        await data.directory.async_apply(1, dict(op='assign', member_id=member['member_id'], target=target))
+        record = data.device_store.devices[MAC]
+        record['uuid'] = 'z' * 16
+        assert data.management.snapshot()['assignments'][0]['orphaned']
+        record.update(BETA)
+        failing = DirectoryStore if failure == 'all_writes' else data.directory._registration_store
+        with patch.object(failing, 'async_save', side_effect=OSError):
+            if failure == 'lost_memory':
+                await data.management.async_close()
+                hass.data[DOMAIN].pop('pending_retirements', None)
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            snapshot = entry.runtime_data.management.snapshot()
+            assert snapshot['assignments'][0]['orphaned']
+            if failure == 'all_writes':
+                assert not snapshot['editable']
+        for _ in range(2):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            snapshot = entry.runtime_data.management.snapshot()
+            assert snapshot['editable'] and snapshot['locks'][0]['target'] != target
+            assert snapshot['assignments'][0]['orphaned']
+
+
+@pytest.mark.parametrize('mutation', ['remove', 'update', 'replace'])
+@offline
+async def test_stale_store(tmp_path, mutation):
+    hass = HomeAssistant(str(tmp_path))
+    first, stale = DeviceStore(hass), DeviceStore(hass)
+    await first.async_load()
+    await first.async_add_device(MAC, dict(BETA))
+    await stale.async_load()
+    old = first.registration(MAC)
+    await first.async_add_device(MAC, dict(BETA))
+    current = first.registration(MAC)
+    assert current and current != old
+    with pytest.raises(ValueError):
+        if mutation == 'remove':
+            await stale.async_remove_device(MAC)
+        elif mutation == 'update':
+            await stale.async_update_device(MAC, name='stale')
+        else:
+            await stale.async_add_device(MAC, dict(BETA))
+    await stale.async_load()
+    assert stale.registration(MAC) == current and stale.devices[MAC] == BETA
+    await hass.async_stop(force=True)
+
+
+@offline
+async def test_independent_device_writers(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    first, stale = DeviceStore(hass), DeviceStore(hass)
+    await first.async_load()
+    await first.async_add_device(MAC, dict(BETA))
+    await stale.async_load()
+    second = '02:00:00:00:00:07'
+    third = '02:00:00:00:00:08'
+    replacement = dict(BETA, uuid='a' * 16)
+    await first.async_add_device(MAC, replacement)
+    current = first.registration(MAC)
+    await stale.async_add_device(second, dict(BETA, uuid='b' * 16, virtual_id='bb'))
+    await asyncio.gather(first.async_update_device(MAC, name='Current'),
+                         stale.async_add_device(third, dict(BETA, uuid='c' * 16, virtual_id='cc')))
+    loaded = DeviceStore(hass)
+    await loaded.async_load()
+    assert loaded.registration(MAC) == current
+    assert loaded.devices[MAC] == dict(replacement, name='Current')
+    assert set(loaded.devices) == {MAC, second, third}
+    await hass.async_stop(force=True)
+
+
+@offline
+async def test_uncertain_device_write(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    store = DeviceStore(hass)
+    await store.async_load()
+    await store.async_add_device(MAC, dict(BETA))
+    original = store.registration(MAC)
+    with patch.object(DirectoryStore, 'async_save', side_effect=OSError), pytest.raises(OSError):
+        await store.async_add_device(MAC, dict(BETA, uuid='b' * 16))
+    assert store.registration(MAC) is None
+    with patch.object(store._store, 'async_load', side_effect=OSError), pytest.raises(OSError):
+        await store.async_load()
+    assert store.registration(MAC) is None
+    with pytest.raises(ValueError):
+        await store.async_remove_device(MAC)
+    await store.async_load()
+    assert store.registration(MAC) == original and store.devices[MAC] == BETA
+    await hass.async_stop(force=True)
+
+
 @offline
 async def test_replacement_target(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
@@ -156,12 +309,13 @@ async def test_replacement_target(tmp_path):
         target = data.management.snapshot()['locks'][0]['target']
         record = data.device_store.devices[MAC]
         record['uuid'] = 'x' * 16
-        conn = connection()
+        conn = await connection(hass)
         with patch.object(data.coordinators[MAC], 'async_request_refresh') as refresh:
             request(hass, entry, conn, 'refresh', target=target)
             await hass.async_block_till_done()
             assert refresh.await_count == 0
-        conn.send_error.assert_called_once()
+        assert not conn.sent[-1]['success']
+        conn.async_handle_close()
         record.update(BETA)
         with pytest.raises(ValueError):
             data.management.resolve(target)
@@ -250,22 +404,22 @@ async def test_snapshot_history_no_poll(tmp_path):
 @offline
 async def test_ws_validation_and_success(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
-        conn = connection()
+        conn = await connection(hass)
         request(hass, entry, conn, 'snapshot')
-        target = conn.send_result.call_args.args[1]['locks'][0]['target']
-        with pytest.raises(probatio.Invalid):
-            request(hass, entry, conn, 'snapshot', extra=True)
+        target = conn.sent[-1]['result']['locks'][0]['target']
+        request(hass, entry, conn, 'snapshot', extra=True)
+        assert not conn.sent[-1]['success']
         request(hass, NS(entry_id='other'), conn, 'snapshot')
         request(hass, entry, conn, 'edit', revision=0, change=dict(op='create', name='Kim', extra=True))
         request(hass, entry, conn, 'edit', revision=0, change=dict(op='create', name='Kim'))
         await hass.async_block_till_done(wait_background_tasks=True)
-        member, = conn.send_result.call_args.args[1]['members']
+        member, = conn.sent[-1]['result']['members']
         assign = dict(op='assign', member_id=member['member_id'])
         request(hass, entry, conn, 'edit', revision=1, change=dict(assign, target='0' * 32))
         request(hass, entry, conn, 'edit', revision=1, change=dict(assign, target=target))
         await hass.async_block_till_done(wait_background_tasks=True)
-        assert conn.send_error.call_count == 3
-        link, = conn.send_result.call_args.args[1]['assignments']
+        assert sum(not m['success'] for m in conn.sent) == 4
+        link, = conn.sent[-1]['result']['assignments']
         assert not link['orphaned']
         with patch.object(entry.runtime_data.coordinators[MAC], 'async_request_refresh') as refresh:
             request(hass, entry, conn, 'refresh', target=target)
@@ -273,13 +427,14 @@ async def test_ws_validation_and_success(tmp_path):
             refresh.assert_awaited_once_with()
         assert await hass.config_entries.async_reload(entry.entry_id)
         assert entry.runtime_data.management.snapshot()['assignments'] == [link]
+        conn.async_handle_close()
 
 
 @offline
 async def test_edit_and_drain(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
         data = entry.runtime_data
-        conn = connection()
+        conn = await connection(hass)
         started, finish = asyncio.Event(), asyncio.Event()
         save = data.directory._store.async_save
 
@@ -297,4 +452,5 @@ async def test_edit_and_drain(tmp_path):
             finish.set()
             await closing
         assert data.directory.snapshot()['revision'] == 1
-        conn.send_result.assert_not_called()
+        assert not any(m['success'] for m in conn.sent)
+        conn.async_handle_close()

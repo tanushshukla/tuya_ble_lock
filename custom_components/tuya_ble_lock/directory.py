@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from homeassistant.helpers.storage import Store
 
+from .const import DOMAIN
+
 _LOGGER = logging.getLogger(__name__)
 _FIELDS = {
     'create': {'op', 'name'},
@@ -148,24 +150,44 @@ class Directory:
             self.editable = False
             self._targets.clear()
             try:
-                store = DirectoryStore(self._store.hass, self._store.key + '.registrations')
+                hass = self._store.hass
+                store = DirectoryStore(hass, self._store.key + '.registrations')
+                self._registration_store = store
+                self._retirement_store = DirectoryStore(hass, store.key + '.retired')
+                pending = hass.data.setdefault(DOMAIN, {}).setdefault('pending_retirements', {})
+                self._retired = pending.setdefault(store.key, set())
+                retired = await self._retirement_store.async_load()
+                if retired is not None:
+                    if any(not _valid_id(k) or v is not True for k, v in retired.items()):
+                        raise ValueError('Invalid retirements')
+                    self._retired.update(retired)
                 saved = await store.async_load()
                 if saved is None:
                     saved = {}
                 if (any(not re.fullmatch('[0-9a-f]{64}', k) or not _valid_id(v)
                         for k, v in saved.items()) or len(set(saved.values())) != len(saved)):
                     raise ValueError('Invalid registrations')
-                current = {key: saved.get(key) or uuid4().hex for key in identities}
-                if current != saved:
-                    await store.async_save(current)
+                current = {key: saved[key] if key in saved and saved[key] not in self._retired
+                           else uuid4().hex for key in identities}
+                await self._persist_registrations(saved, current)
             except Exception:
                 _LOGGER.error('Registration storage unavailable; editing disabled')
                 return {}
-            self._registration_store = store
             self._registrations = current
             self._targets = set(current.values())
             self.editable = True
             return current.copy()
+
+    async def _persist_registrations(self, previous, current):
+        """Journal retirements before replacing the map. Retain the HA guard on any failure."""
+        self._retired.update(set(previous.values()) - set(current.values()))
+        if self._retired:
+            await self._retirement_store.async_save(dict.fromkeys(self._retired, True))
+        if current != previous:
+            await self._registration_store.async_save(current)
+        if self._retired:
+            await self._retirement_store.async_save({})
+            self._retired.clear()
 
     async def async_drain(self):
         async with self._lock:
@@ -175,7 +197,7 @@ class Directory:
             self._targets.clear()
             if remaining != self._registrations:
                 try:
-                    await self._registration_store.async_save(remaining)
+                    await self._persist_registrations(self._registrations, remaining)
                 except Exception:
                     _LOGGER.error('Could not persist retired registrations')
             self._registrations = {}

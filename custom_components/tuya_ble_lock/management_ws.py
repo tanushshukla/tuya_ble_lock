@@ -1,5 +1,7 @@
 """Home Assistant authenticated admin commands for the lock panel."""
 
+from time import time
+
 import voluptuous as vol
 from homeassistant.auth import EVENT_USER_REMOVED, EVENT_USER_UPDATED
 from homeassistant.components import websocket_api as ws
@@ -10,8 +12,11 @@ from .const import DOMAIN
 
 
 def _current(hass, connection, msg, expected=None):
-    user = connection.user
-    if not user or not user.is_active or not user.is_admin:
+    # HA resolves a token through its current owner in the auth store. The
+    # socket's cached User can still look active after removal or revocation.
+    token = hass.auth.async_get_refresh_token(connection.refresh_token_id)
+    if (not token or token.user is not connection.user or not token.user.is_active
+            or not token.user.is_admin or (token.expire_at is not None and token.expire_at <= time())):
         raise PermissionError
     entry = hass.config_entries.async_get_entry(msg['entry_id'])
     if (not entry or entry.domain != DOMAIN or entry.state != ConfigEntryState.LOADED
@@ -64,16 +69,22 @@ def _subscribe(hass, connection, msg, manager):
 @ws.async_response
 async def _handle(hass, connection, msg):
     key = msg['id']
+    pending = object()
     try:
         manager = _current(hass, connection, msg)
 
         def authorize():
+            if pending not in connection.subscriptions:
+                raise PermissionError
             _current(hass, connection, msg, manager)
 
         operation = msg['type'].split('/')[-1]
         if operation == 'subscribe':
             _subscribe(hass, connection, msg, manager)
             return
+        # HA drops all subscriptions on disconnect. The command task itself
+        # can outlive that connection while waiting for the directory lock.
+        connection.subscriptions[pending] = lambda: None
         if operation == 'edit':
             await manager.async_edit(msg['revision'], msg['change'], authorize)
         elif operation == 'refresh':
@@ -86,6 +97,8 @@ async def _handle(hass, connection, msg):
         connection.send_error(key, 'unauthorized', 'Active administrator required')
     except Exception:
         connection.send_error(key, 'invalid_request', 'Request unavailable or stale')
+    finally:
+        connection.subscriptions.pop(pending, None)
 
 
 @callback
