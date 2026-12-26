@@ -577,7 +577,7 @@ async def test_durable_registration(tmp_path, change):
 @offline
 @pytest.mark.parametrize('online,status', [(True, 'online'), (False, 'offline'), (1, 'unknown')])
 @pytest.mark.parametrize('remote,users,expected', [
-    (dict(remote_unlock_type='remoteUnlockWithPwd', open=True), [{}], ('with_password', 'nonempty')),
+    (dict(remote_unlock_type='remoteUnlockWithPwd', open=True), [{'name': 'discard-me'}], ('with_password', 'nonempty')),
     ([dict(remote_unlock_type='remoteUnlockWithoutPwd', open=True)], [], ('without_password', 'empty')),
     ([dict(remote_unlock_type='remoteUnlockWithoutPwd', open=True),
       dict(remote_unlock_type='remoteUnlockWithPwd', open=True)], [], ('both', 'empty')),
@@ -589,7 +589,7 @@ async def test_durable_registration(tmp_path, change):
     ([], [], ('malformed', 'empty')),
     (None, None, ('plan', 'error')),
 ])
-async def test_availability(tmp_path, remote, users, expected, online, status):
+async def test_availability(tmp_path, remote, users, expected, online, status, caplog):
     from test_cloud_api import Session, TOKEN, client
 
     async with cloud_setup(tmp_path, (0,)) as s:
@@ -602,13 +602,81 @@ async def test_availability(tmp_path, remote, users, expected, online, status):
                           (200, dict(success=remote is not None, result=remote, code=28841101), {}),
                           (200, dict(success=users is not None, result=users, code=0), {}))
         s.monitors[0]._api = client(session)
-        request(s.hass, s.entry, conn, 'availability', target=lock['target'])
+        request(s.hass, s.entry, conn, 'availability', target=lock['target'], monitor_generation=lock['monitor_generation'])
         await s.hass.async_block_till_done(wait_background_tasks=True)
+        assert 'discard-me' not in json.dumps(conn.sent) + caplog.text
         assert conn.sent[-1]['result'] == dict(remote=expected[0], users=expected[1], cloud=status)
         assert len(session.calls) == 4
         assert session.calls[2][0].endswith('/door-lock/remote-unlocks')
         assert session.calls[3][0].endswith('/users')
         assert not s.clock.timers
+
+
+@offline
+async def test_availability_unmonitored(tmp_path):
+    async with installation(tmp_path) as (hass, entry, *_):
+        conn = await connection(hass)
+        request(hass, entry, conn, 'snapshot')
+        lock = conn.sent[-1]['result']['locks'][0]
+        assert not lock['can_check_availability'] and not lock.get('monitor_generation')
+        request(hass, entry, conn, 'availability', target=lock['target'], monitor_generation='stale')
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert not conn.sent[-1]['success']
+
+
+@offline
+async def test_availability_generation(tmp_path):
+    async with cloud_setup(tmp_path, (0,)) as s:
+        conn = await connection(s.hass)
+
+        def snapshot():
+            request(s.hass, s.entry, conn, 'snapshot')
+            return conn.sent[-1]['result']['locks'][0]
+
+        lock = snapshot()
+        marker = lock['monitor_generation']
+        assert marker and marker == snapshot()['monitor_generation']
+        monitor, = s.monitors
+        monitor._pause('unavailable')
+        monitor._check_start()
+        assert snapshot()['monitor_generation'] != marker
+        monitor._api.availability_read = AsyncMock()
+        request(s.hass, s.entry, conn, 'availability', target=lock['target'], monitor_generation=marker)
+        await s.hass.async_block_till_done(wait_background_tasks=True)
+        assert not conn.sent[-1]['success']
+        monitor._api.availability_read.assert_not_awaited()
+
+
+@offline
+@pytest.mark.parametrize('stage', ['detail', 'renewal', 'gate', 'users'])
+async def test_availability_prerequisite(tmp_path, stage):
+    from test_cloud_api import Session, TOKEN, client
+
+    async with cloud_setup(tmp_path, (0,)) as s:
+        conn = await connection(s.hass)
+        monitor, = s.monitors
+        lock, = s.data.management.snapshot()['locks']
+        detail, = s.api.details.values()
+        token = dict(TOKEN, result=dict(TOKEN['result'], expire_time=1)) if stage == 'renewal' else TOKEN
+        responses = [token]
+        if stage in ('renewal', 'users'):
+            responses.append(dict(success=True, result=detail))
+        if stage == 'users':
+            responses.append(dict(success=True, result=dict(remote_unlock_type='remoteUnlockWithPwd', open=False)))
+        responses.append(dict(success=False, code=28841101))
+        session = Session(*[(200, body, {}) for body in responses])
+        monitor._api = client(session)
+        if stage == 'gate':
+            monitor._project.until = 100
+        request(s.hass, s.entry, conn, 'availability', target=lock['target'], monitor_generation=monitor._generation)
+        await s.hass.async_block_till_done(wait_background_tasks=True)
+        if stage == 'users':
+            expected = dict(cloud='unknown', remote='disabled', users='plan')
+        else:
+            expected = dict(cloud='unknown', remote='not_checked', users='not_checked',
+                            prerequisite='rate_limit' if stage == 'gate' else 'plan')
+        assert conn.sent[-1]['result'] == expected
+        assert len(session.calls) == (0 if stage == 'gate' else len(responses))
 
 
 @offline
@@ -624,7 +692,7 @@ async def test_availability_stale(tmp_path, loss):
         session = Session((200, TOKEN, {}), (200, dict(success=True, result=detail), {}),
                           (429, {}, {}))
         monitor._api = client(session)
-        request(s.hass, s.entry, conn, 'availability', target=lock['target'])
+        request(s.hass, s.entry, conn, 'availability', target=lock['target'], monitor_generation=monitor._generation)
         assert len(session.calls) == 1
         if loss == 'pause':
             monitor._pause('unavailable')
@@ -635,14 +703,14 @@ async def test_availability_stale(tmp_path, loss):
             conn.async_handle_close()
         await s.hass.async_block_till_done(wait_background_tasks=True)
         if loss == 'limit':
-            assert conn.sent[-1]['result'] == dict(remote='rate_limit', users='rate_limit', cloud='unknown')
+            assert conn.sent[-1]['result'] == dict(remote='rate_limit', users='not_checked', cloud='unknown')
             assert len(session.calls) == 3 and monitor._project.until > 0
         else:
             assert len(session.calls) == 1 and not any(m['success'] for m in conn.sent)
 
 
 @offline
-@pytest.mark.parametrize('loss', ['admin', 'suspended', 'binding', 'remote', 'users'])
+@pytest.mark.parametrize('loss', ['admin', 'suspended', 'binding', 'remote', 'users', 'revoked', 'token'])
 async def test_availability_authority(tmp_path, loss):
     async with cloud_setup(tmp_path, (0,)) as s:
         conn = await connection(s.hass)
@@ -656,6 +724,11 @@ async def test_availability_authority(tmp_path, loss):
                 return {} if loss == 'binding' else s.api.details[device].copy()
             if loss == kind:
                 monitor.retire()
+            if loss == 'revoked' and kind == 'remote':
+                conn.user.groups = []
+            if loss == 'token' and kind == 'users':
+                conn.subscriptions.pop('auth')()  # Socket remains open after token revocation.
+                s.hass.auth.async_remove_refresh_token(s.hass.auth.async_get_refresh_token(conn.refresh_token_id))
             return 'disabled' if kind == 'remote' else 'empty'
 
         s.api.availability_read = read
@@ -663,10 +736,13 @@ async def test_availability_authority(tmp_path, loss):
             conn.user.groups = []
         elif loss == 'suspended':
             monitor._suspended = 'permission'
-        request(s.hass, s.entry, conn, 'availability', target=lock['target'])
+        request(s.hass, s.entry, conn, 'availability', target=lock['target'], monitor_generation=monitor._generation)
         await s.hass.async_block_till_done(wait_background_tasks=True)
         assert not conn.sent[-1]['success']
-        assert reads == {'admin': [], 'suspended': [], 'binding': ['detail'],
+        if loss in ('revoked', 'token'):
+            assert conn.sent[-1]['error']['code'] == 'unauthorized'
+        assert reads == {'admin': [], 'suspended': [], 'binding': ['detail'], 'revoked': ['detail', 'remote'],
+                         'token': ['detail', 'remote', 'users'],
                          'remote': ['detail', 'remote'], 'users': ['detail', 'remote', 'users']}[loss]
 
 

@@ -95,7 +95,49 @@ test('navigation, literal labels, zero, missing readings and read-only refresh',
 });
 
 const submit = form => form.onsubmit({preventDefault() {}});
-const monitored = {...snapshot, locks:[{...snapshot.locks[0], can_check_availability:true}]};
+const monitored = {...snapshot, locks:[{...snapshot.locks[0], can_check_availability:true, monitor_generation:'first'}]};
+test('availability survives telemetry during and after a check, until monitor replacement', async () => {
+  const {root, subscriptions, hass} = mount();
+  const update = subscriptions[0].fn;
+  update(monitored);
+  let finish;
+  hass.callWS = () => new Promise(resolve => { finish = resolve; });
+  const pending = root.button('Check Tuya availability').onclick();
+  const lock = monitored.locks[0];
+  update({...snapshot, locks:[{...lock, available:true}, {...lock, target:'b'}]});
+  finish({remote:'disabled', users:'empty'});
+  await pending;
+  assert.match(root.textContent, /Remote unlocking: disabled/);
+  update({...snapshot, locks:[{...lock, target:'b', monitor_generation:'other'}, lock]});
+  assert.match(root.textContent, /Last check.*Remote unlocking: disabled/);
+  update({...snapshot, locks:[{...lock, monitor_generation:'replacement'}]});
+  assert.doesNotMatch(root.textContent, /Remote unlocking: disabled/);
+});
+test('availability distinguishes failed prerequisite and endpoint subscription denial', async () => {
+  const {root, subscriptions, hass} = mount();
+  subscriptions[0].fn(monitored);
+  hass.callWS = async () => ({prerequisite:'plan', remote:'not_checked', users:'not_checked'});
+  await root.button('Check Tuya availability').onclick();
+  assert.match(root.textContent, /Prerequisite: unsupported by subscription/);
+  assert.match(root.textContent, /Remote unlocking: not checked. Device user list: not checked/);
+  hass.callWS = async () => ({remote:'plan', users:'empty'});
+  await root.button('Check Tuya availability').onclick();
+  assert.match(root.textContent, /Remote unlocking: unsupported by subscription. Device user list: empty/);
+  assert.doesNotMatch(root.textContent, /Prerequisite:/);
+});
+test('completed availability clears on lost eligibility and disconnect', async () => {
+  const {root, subscriptions, hass, events} = mount();
+  hass.callWS = async () => ({remote:'disabled', users:'empty'});
+  subscriptions[0].fn(monitored);
+  for (const loss of ['eligibility', 'disconnect']) {
+    await root.button('Check Tuya availability').onclick();
+    assert.match(root.textContent, /Remote unlocking: disabled/);
+    if (loss === 'eligibility') subscriptions[0].fn(snapshot);
+    else { events.disconnected(); events.ready(); }
+    subscriptions.at(-1).fn(monitored);
+    assert.doesNotMatch(root.textContent, /Remote unlocking: disabled/);
+  }
+});
 test('availability separates enabled methods, cloud status and no returned users', async () => {
   const {root, subscriptions, hass} = mount();
   subscriptions[0].fn(monitored);
@@ -115,7 +157,7 @@ test('availability is manual, minimized and never enables controls', async () =>
   hass.callWS = async msg => { calls.push(msg); return {remote:'disabled', users:'empty', extra:'discard'}; };
   assert.deepEqual(calls, []);
   await root.button('Check Tuya availability').onclick();
-  assert.deepEqual(calls, [{type:'tuya_ble_lock/availability', entry_id:'hub', target:'a'}]);
+  assert.deepEqual(calls, [{type:'tuya_ble_lock/availability', entry_id:'hub', target:'a', monitor_generation:'first'}]);
   assert.match(root.textContent, /Remote unlocking: disabled/);
   assert.doesNotMatch(root.textContent, /discard/);
   assert.equal(root.button('Unlock').disabled, true);
@@ -125,13 +167,17 @@ test('availability is manual, minimized and never enables controls', async () =>
   assert.equal(root.button('Enroll').disabled, true);
 });
 
-for (const loss of ['connection','target']) test(`discard late availability after ${loss} change`, async () => {
-  const {root, subscriptions, hass, events} = mount();
+for (const loss of ['connection','target','monitor','eligibility','hub','session']) test(`discard late availability after ${loss} change`, async () => {
+  const {root, subscriptions, hass, events, panel} = mount();
   subscriptions[0].fn(monitored);
   let finish;
   hass.callWS = () => new Promise(resolve => { finish = resolve; });
   const pending = root.button('Check Tuya availability').onclick();
   if (loss === 'connection') { events.disconnected(); events.ready(); }
+  else if (loss === 'monitor') subscriptions[0].fn({...snapshot, locks:[{...monitored.locks[0], monitor_generation:'new'}]});
+  else if (loss === 'eligibility') subscriptions[0].fn(snapshot);
+  else if (loss === 'hub') panel.panel = {config:{entry_ids:['other']}};
+  else if (loss === 'session') panel.hass = {...hass, connection:{...hass.connection}};
   else subscriptions[0].fn({...snapshot, locks:[]});
   subscriptions.at(-1).fn(monitored);
   finish({remote:'disabled', users:'empty'});

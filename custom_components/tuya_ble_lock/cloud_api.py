@@ -31,6 +31,10 @@ class CloudError(Exception):
         self.retry_after = retry_after
 
 
+class PrerequisiteError(CloudError):
+    """Token acquisition failed before the requested endpoint was called."""
+
+
 def _retry_after(value: str | None) -> int | None:
     if not value:
         return None
@@ -168,7 +172,10 @@ class CloudAPI:
             raise CloudError('device')
         suffix, summarize = {'detail': ('', None), 'remote': ('/door-lock/remote-unlocks', _remote),
                              'users': ('/users', _users)}[kind]
-        token = await self._access_token()
+        try:
+            token = await self._access_token()
+        except CloudError as exc:
+            raise PrerequisiteError(exc.kind, exc.retry_after) from None
         guard()  # Token acquisition can outlive the binding or admin session.
         return await self._get(f'/v1.0/devices/{device_id}{suffix}', token, summarize=summarize)
 

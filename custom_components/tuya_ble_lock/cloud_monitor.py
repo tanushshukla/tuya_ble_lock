@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 from hashlib import sha256
+from secrets import token_urlsafe
 from time import monotonic
 
 from homeassistant.config_entries import ConfigEntryChange, SIGNAL_CONFIG_ENTRY_CHANGED
@@ -13,7 +14,7 @@ from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util.dt import utcnow
 
-from .cloud_api import CloudAPI, CloudError
+from .cloud_api import CloudAPI, CloudError, PrerequisiteError
 from .cloud_identity import Binding, resolve_device_id, verify_binding
 from .cloud_reports import ActivityWindow, decode_shadow
 from .const import DOMAIN
@@ -146,7 +147,7 @@ class CloudMonitor:
         self._suspended = reason if reason in _SUSPEND else None
         self._remove = []
         self._started = self._ready = False
-        self._generation = object()
+        self._generation = token_urlsafe(16)
         self._identity = None
         self._credentials = self._project_stamp(config)
 
@@ -241,7 +242,7 @@ class CloudMonitor:
 
     def _pause(self, status):
         """Retire this generation even if cancellation races a quick reload."""
-        self._generation = object()
+        self._generation = token_urlsafe(16)
         for invalidate in list(self._entry.runtime_data.cloud_flows.values()):
             invalidate(self._binding.mac)
         self._ready = False
@@ -321,34 +322,40 @@ class CloudMonitor:
     def can_check_availability(self):
         return self._ready and not self._suspended and self._api is not None
 
+    @property
+    def availability_generation(self):
+        return self._generation if self.can_check_availability else None
+
     async def async_availability(self, authorize):
         """One manual check, isolated from monitoring state and scheduling."""
         generation = self._generation
 
         def guard():
             authorize()
-            if (generation is not self._generation or not self.can_check_availability
+            if (generation != self.availability_generation
                     or not self._valid() or asyncio.current_task().cancelling()):
                 raise ValueError
 
         guard()
-        results = {'cloud': 'unknown'}
+        results = {'cloud': 'unknown', 'remote': 'not_checked', 'users': 'not_checked'}
         for kind in ('detail', 'remote', 'users'):
             async with self._project.gate:
                 guard()
                 try:
                     self._project.check()
                 except CloudError:
-                    return {'remote': 'rate_limit', 'users': 'rate_limit', **results}
+                    return dict(results, prerequisite='rate_limit')
                 try:
                     value = await self._api.availability_read(self._binding.device_id, kind, guard)
                 except CloudError as exc:
                     self._project.limit(exc, self._delay)
                     guard()
                     status = exc.kind if exc.kind in ('plan', 'malformed', 'rate_limit') else 'error'
-                    if kind == 'detail' or exc.kind in ('rate_limit', 'token'):
-                        return {'remote': status, 'users': status, **results}
+                    if kind == 'detail' or isinstance(exc, PrerequisiteError):
+                        return dict(results, prerequisite=status)
                     results[kind] = status
+                    if exc.kind in ('rate_limit', 'token'):
+                        return results
                     continue
                 guard()
                 if kind == 'detail':
@@ -420,6 +427,7 @@ class CloudMonitor:
         """Called synchronously after ownership validation. Copy only the changed row."""
         if self._suspended == reason:
             return
+        self._generation = token_urlsafe(16)
         config = self._entry.data['cloud_monitor']
         rows = dict(config['bindings'])
         mac = self._binding.mac

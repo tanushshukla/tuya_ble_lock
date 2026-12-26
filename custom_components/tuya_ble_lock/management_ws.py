@@ -49,7 +49,9 @@ def _snapshot(hass, connection, manager):
     for lock in data['locks']:
         coordinator = manager.resolve(lock['target'])
         monitor = manager.data.cloud_monitors.get(coordinator.mac)
-        lock['can_check_availability'] = bool(monitor and monitor.can_check_availability)
+        marker = monitor.availability_generation if monitor else None
+        lock['can_check_availability'] = bool(marker)
+        lock['monitor_generation'] = marker
         dispatcher = coordinator.dispatcher
         if data['editable'] and _scope(hass, connection, manager, coordinator, dispatcher.binding()):
             for action in ('lock', 'unlock'):
@@ -193,6 +195,8 @@ async def _handle(hass, connection, msg):
             target = msg['target']
             coordinator = manager.resolve(target)
             monitor = manager.data.cloud_monitors[coordinator.mac]
+            if msg['monitor_generation'] != monitor.availability_generation:
+                raise ValueError
 
             def current():
                 authorize()
@@ -248,7 +252,7 @@ def register(hass):
         ('credential_confirm', credential), ('credential_change', {**credential, 'token': str}),
         ('confirm', control), ('command', {**control, 'token': str}),
         ('snapshot', {}), ('subscribe', {}), ('refresh', {'target': str}),
-        ('availability', {'target': str}),
+        ('availability', {'target': str, 'monitor_generation': str}),
         ('edit', {'revision': int, 'change': dict}),
     ):
         command = f'{DOMAIN}/{op}'

@@ -34,7 +34,11 @@ using `GET /v1.0/devices/{device_id}/door-lock/remote-unlocks` and
 `GET /v1.0/devices/{device_id}/users`. There is no scheduled check or retry.
 The panel shows only cloud status, remote method status and whether the user
 list was empty or nonempty, or a sanitized error. Code `28841101` indicates
-subscription coverage is missing. User records are discarded.
+subscription coverage is missing for the request that returned it. A failed
+prerequisite is reported separately; skipped endpoints show **not checked**.
+User records are discarded. Last-check results are historical and survive
+routine telemetry. They clear when the registration, eligible monitor,
+session or hub changes.
 
 An enabled method can coexist with an offline cloud report and an empty user
 list. None of these proves reachability, physical state, credential presence

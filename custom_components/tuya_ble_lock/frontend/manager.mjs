@@ -182,14 +182,15 @@ function activity(card, lock, data) {
   }
 }
 function availabilityText(result) {
-  const errors = {plan:'unsupported by subscription', malformed:'invalid response',
+  const errors = {not_checked:'not checked', plan:'unsupported by subscription', malformed:'invalid response',
     rate_limit:'rate limited', error:'request failed'};
   const remote = {...errors, disabled:'disabled', with_password:'enabled with password',
     without_password:'enabled without password', both:'enabled with and without password'};
   const users = {...errors, empty:'empty', nonempty:'nonempty'};
   const label = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : 'invalid response';
   const cloud = ['online', 'offline'].includes(result.cloud) ? result.cloud : 'unknown';
-  return `Tuya cloud: ${cloud}. Remote unlocking: ${label(remote, result.remote)}. Device user list: ${label(users, result.users)}.`;
+  const prerequisite = result.prerequisite ? `Prerequisite: ${label(errors, result.prerequisite)}. ` : '';
+  return `${prerequisite}Tuya cloud: ${cloud}. Remote unlocking: ${label(remote, result.remote)}. Device user list: ${label(users, result.users)}.`;
 }
 
 function locks(section, page, data, refresh, controls, command, check, availability) {
@@ -240,13 +241,15 @@ function locks(section, page, data, refresh, controls, command, check, availabil
     if (page === 'Locks' || page === 'Credentials') {
       card.append(el('p', 'Bluetooth reports cannot verify cloud permissions or credential slots. Existing fingerprints need no re-enrollment.'));
       card.append(el('p', 'Tuya limits remote locking to all-in-one Wi-Fi locks. These Bluetooth models have no confirmed Lock route.'));
-      const inspect = button('Check Tuya availability', lock.can_check_availability === true && check ? () => check(lock.target) : null);
+      const eligible = lock.can_check_availability === true && !!lock.monitor_generation;
+      const inspect = button('Check Tuya availability', eligible && check ? () => check(lock) : null);
       inspect.setAttribute('aria-label', `Check Tuya availability · ${lockLabel(data, lock)}`);
       controls.set(`availability:${lock.target}`, inspect);
       card.append(inspect);
-      if (!lock.can_check_availability) card.append(el('p', 'Requires an active, opted-in Developer monitor for this lock.'));
+      if (!eligible) card.append(el('p', 'Requires an active, opted-in Developer monitor for this lock.'));
       else {
-        if (availability?.target === lock.target) card.append(el('p', availability.text, 'notice'));
+        const last = availability.get(lock.target);
+        if (last?.text) card.append(el('p', `Last check (historical): ${last.text}`, 'notice'));
         card.append(el('p', 'An enabled method does not guarantee reachability. These results do not authorize control, establish lock state or verify whether credentials exist.'));
       }
     }
@@ -282,7 +285,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   }
   reset() {
     this.epoch++;
-    this.availability = null;
+    this.availability = new Map();
     this.data = this.view = this.heading = this.content = this.controls = null;
     this.busy = false;
     this.unsubscribe?.();
@@ -319,6 +322,14 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   message(op, fields = {}) {
     return {type:`tuya_ble_lock/${op}`, entry_id:this.entry, ...fields};
   }
+  acceptSnapshot(data) {
+    for (const [target, check] of this.availability) {
+      const lock = data.locks.find(item => item.target === target);
+      if (lock?.can_check_availability !== true || lock.monitor_generation !== check.generation)
+        this.availability.delete(target);
+    }
+    this.data = data;
+  }
   async subscribe(notice = '') {
     this.reset();
     const epoch = this.epoch;
@@ -333,9 +344,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
         }
         if (data.revision < this.data?.revision) return;
         const previous = this.data;
-        this.snapshotGeneration = Symbol();
-        this.availability = null;
-        this.data = data;
+        this.acceptSnapshot(data);
         // Routine telemetry must not interrupt typing. Registration changes must.
         if (previous && this.page === 'Members' && previous.revision === data.revision &&
             previous.editable === data.editable && targets(previous) === targets(data)) return;
@@ -361,8 +370,8 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     if (!current() || (confirmation && !window.confirm(confirmation)) || !current()) return;
     const epoch = this.epoch;
     const before = this.data;
-    const generation = this.snapshotGeneration;
-    if (op === 'availability') this.availability = null;
+    const check = op === 'availability' ? {generation:fields.monitor_generation} : null;
+    if (check) this.availability.set(fields.target, check);
     this.busy = true;
     this.render('Working…');
     try {
@@ -377,14 +386,14 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
       if (epoch !== this.epoch) return;
       if (op === 'availability') {
         this.busy = false;
-        if (generation !== this.snapshotGeneration || !this.ha.user.is_admin || this.ha.connected === false ||
+        if (this.availability.get(fields.target) !== check || !this.ha.user.is_admin || this.ha.connected === false ||
             this.connection.connected === false) return this.render('Check discarded. Review the latest data.');
-        this.availability = {target:fields.target, text:availabilityText(result)};
+        check.text = availabilityText(result);
         return this.render();
       }
       // Directory revisions do not advance for telemetry or registration updates.
       if (result.revision > this.data.revision ||
-          (this.data === before && result.revision === before.revision)) this.data = result;
+          (this.data === before && result.revision === before.revision)) this.acceptSnapshot(result);
       this.busy = false;
       this.render(op === 'command' ? `Command outcome: ${result.outcome}. Verify the lock before acting again.` :
         op === 'edit' ? 'Directory saved.' : 'Refresh requested. Check the receipt time.');
@@ -448,7 +457,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
     } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls,
       !this.busy && data.editable && ((lock, action, label) => this.send(view, 'command',
         {target:lock.target, action, revision:view.revision}, `${label} ${lockLabel(data, lock)}?`)),
-      !this.busy && (target => this.send(view, 'availability', {target})), this.availability);
+      !this.busy && (({target, monitor_generation}) => this.send(view, 'availability', {target, monitor_generation})), this.availability);
     this.content.replaceChildren(section);
     if (focused) {
       const next = controls.get(focused);
