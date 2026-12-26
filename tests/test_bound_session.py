@@ -356,6 +356,27 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         assert not self.transport.is_connected
         self.assert_cleared(session)
 
+    async def test_v2_store_collision_while_subscription_queued(self):
+        session = self.v2_session()
+        resolve = session._resolve_gatt_uuids
+
+        def queue_collision():
+            # Run after resolution, ahead of the scheduled subscription task.
+            asyncio.get_running_loop().call_soon(
+                self.store.devices.update, {'02:00:00:00:00:02': dict(uuid=UUID)}
+            )
+            return resolve()
+
+        with (patch.object(session, '_resolve_gatt_uuids', queue_collision),
+              patch.object(self.transport, 'start_notify') as subscribe,
+              patch.object(self.transport, 'write_gatt_char') as write):
+            assert not await session.async_connect()
+            subscribe.assert_not_called()
+            write.assert_not_called()
+        assert session.failure_stage == 'security v2 credentials'
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
+
     async def test_v2_store_collision_during_subscription_blocks_writes(self):
         session = self.v2_session()
 

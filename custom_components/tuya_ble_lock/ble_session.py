@@ -553,8 +553,15 @@ class TuyaBLELockSession:
             stage = 'characteristics'
             if self._resolve_gatt_uuids() != (WRITE_UUID, NOTIFY_UUID):
                 raise ValueError
+
+            async def subscribe():
+                if not active():
+                    raise ConnectionError
+                check_binding()
+                await client.start_notify(NOTIFY_UUID, notified)
+
             stage = 'subscribe'
-            await self._monitor_io(client.start_notify(NOTIFY_UUID, notified), _REPLY_TIMEOUT)
+            await self._monitor_io(subscribe(), _REPLY_TIMEOUT)
             if not active():
                 raise ConnectionError
             check_binding()
