@@ -262,6 +262,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             protocol_version=protocol_version,
             monitor_only=profile.get('monitor_only', False),
             address=mac, record=dev_data, profile=profile, device_store=device_store,
+            hub_entry=entry,
         )
         coordinator = TuyaBLELockCoordinator(
             hass, entry, mac, device_name, dev_data, ble_device, session, profile,

@@ -21,6 +21,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from . import cloud_monitor as cloud
+from .capabilities import account_stamp, imported_material, key_status
 from .cloud_identity import resolve_device_id, verify_binding
 from .const import (
     DOMAIN,
@@ -30,7 +31,8 @@ from .const import (
     CONF_TUYA_REGION,
 )
 from .device_store import DeviceStore
-from .device_profiles import monitor_record
+from .device_profiles import monitor_record, selected_device
+from .provisioning import async_fetch_pair
 from .readiness import readiness
 from .tuya_cloud import async_fetch_auth_key
 
@@ -359,11 +361,16 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
     def _bindings(self):
         return self._config.get('bindings', {})
 
+    @property
+    def _ble_bindings(self):
+        return self.config_entry.data.get('ble_bindings', {})
+
     def _stamp(self):
         # Polls may change suspension while editing. Merge from live rows on save.
         rows = {mac: {k: v for k, v in row.items() if k != 'suspended'}
                 for mac, row in self._bindings.items()}
-        return hashlib.sha256(repr(dict(self._config, bindings=rows)).encode()).digest()
+        state = (dict(self._config, bindings=rows), self._ble_bindings, self._owner().device_store.devices)
+        return hashlib.sha256(repr(state).encode()).digest()
 
     async def async_step_init(self, user_input=None):
         if user_input is None:
@@ -376,6 +383,8 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             locks = {mac: f'{c.device_name} ({mac})' for mac, c in runtime.coordinators.items()
                      if runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
             for mac in self._bindings:  # Allow offline removal of a stale binding.
+                locks.setdefault(mac, mac)
+            for mac in self._ble_bindings:
                 locks.setdefault(mac, mac)
             if not locks:
                 return self.async_abort(reason='no_locks')
@@ -403,10 +412,20 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
                 fields[vol.Optional('show_reports', default=False)] = bool
             runtime = self._owner()
             coordinator = runtime.coordinators.get(self._mac)
+            actions = {'none': 'Keep Bluetooth settings'}
+            if coordinator:
+                actions['import'] = 'Import Security V2 keys'
+            if self._mac in self._ble_bindings:
+                actions['remove'] = 'Remove Security V2 keys'
+            fields[vol.Optional('ble_action', default='none')] = vol.In(actions)
             status = readiness(self._accounts(), runtime.device_store.devices, self._mac,
                                self._bindings.get(self._mac, {}), coordinator._session if coordinator else None)
             return self.async_show_form(step_id='settings', data_schema=vol.Schema(fields),
                                         description_placeholders=status)
+        if user_input.get('ble_action') == 'import':
+            return await self.async_step_ble_import()
+        if user_input.get('ble_action') == 'remove':
+            return await self.async_step_ble_remove()
         if user_input.get('show_reports'):
             return await self.async_step_reports()
         if user_input['enabled']:
@@ -416,6 +435,93 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         bindings = dict(self._bindings)
         del bindings[self._mac]
         return self._save(dict(self._config, bindings=bindings) if bindings else None)
+
+    def _ble_target(self, account):
+        entries = self._accounts()
+        devices = self._owner().device_store.devices
+        device_id = resolve_device_id(entries, devices, self._mac, account)
+        target = selected_device(entries, account, device_id)
+        if not target or key_status(target['local_key']) != 'Available':
+            raise ValueError
+        entry = next(e for e in entries if e.entry_id == account)
+        return (device_id, account_stamp(entry), id(entry), id(entry.runtime_data),
+                hashlib.sha256(target['local_key'].encode()).digest())
+
+    async def async_step_ble_import(self, user_input=None):
+        if not self._current() or self._validation:
+            return self.async_abort(reason='changed')
+        if user_input is None:
+            self._targets = {}
+            accounts = {}
+            for entry in self._accounts():
+                account = entry.entry_id
+                try:
+                    self._targets[account] = self._ble_target(account)
+                except ValueError:
+                    continue
+                accounts[account] = f'Tuya …{account[-6:]}'
+            if not accounts:
+                return self.async_abort(reason='ble_identity')
+            masked = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
+            return self.async_show_form(step_id='ble_import', data_schema=vol.Schema({
+                vol.Required('entry_id'): vol.In(accounts),
+                vol.Required(CONF_EMAIL): masked,
+                vol.Required(CONF_PASSWORD): masked,
+                vol.Required('country_code'): str,
+            }))
+
+        account = user_input['entry_id']
+        try:
+            target = self._targets.get(account)
+            if not target or target != self._ble_target(account):
+                return self.async_abort(reason='changed')
+            self._watch(90)
+            self._validation = asyncio.create_task(async_fetch_pair(
+                self.hass, user_input[CONF_EMAIL].strip(), user_input[CONF_PASSWORD],
+                user_input['country_code'].strip(), target[0]))
+            pair = await self._validation
+            if not self._current() or target != self._ble_target(account):
+                return self.async_abort(reason='changed')
+            row = dict(pair, address=self._mac, entry_id=account, account_stamp=target[1])
+            devices = self._owner().device_store.devices
+            if not imported_material(self._accounts(), devices, self._mac, row):
+                return self.async_abort(reason='ble_identity')
+        except asyncio.CancelledError:
+            if self._removed and not asyncio.current_task().cancelling():
+                return self.async_abort(reason='changed')
+            raise
+        except Exception:
+            return self.async_abort(reason='ble_failed')
+        finally:
+            self._validation = None
+            self._clear()
+        return await self._save_ble(row)
+
+    async def async_step_ble_remove(self, user_input=None):
+        if not self._current() or self._mac not in self._ble_bindings:
+            return self.async_abort(reason='changed')
+        if user_input is None:
+            return self.async_show_form(step_id='ble_remove', data_schema=vol.Schema({}))
+        return await self._save_ble(None)
+
+    async def _save_ble(self, row):
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+        if not self._current():
+            return self.async_abort(reason='changed')
+        entry = self.config_entry
+        data = dict(entry.data)
+        rows = dict(data.pop('ble_bindings', {}))
+        if row is None:
+            del rows[self._mac]
+        else:
+            rows[self._mac] = row
+        if rows:
+            data['ble_bindings'] = rows
+        self.hass.config_entries.async_update_entry(entry, data=data)
+        if not await self.hass.config_entries.async_reload(entry.entry_id):
+            return self.async_abort(reason='ble_reload')
+        return self.async_create_entry(title='', data=dict(entry.options))
 
     async def async_step_reports(self, user_input=None):
         if user_input is not None:

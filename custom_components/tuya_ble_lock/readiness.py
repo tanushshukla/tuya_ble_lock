@@ -14,6 +14,13 @@ def readiness(entries, devices, mac, binding, session):
     if not record or session is None:
         return result
 
+    if session.provisioned:
+        if session._v2_material() is None:
+            return dict(result, bluetooth='Blocked: Security V2 credentials unavailable')
+        return dict(account='Selected and loaded', identity='Verified', local='Available',
+                    security='Available', bluetooth='Security V2: authenticated session'
+                    if session.authenticated else 'Security V2: authentication unverified')
+
     legacy = 'tuya_entry_id' not in record
     source = binding if legacy else record
     entry_id = source.get('entry_id' if legacy else 'tuya_entry_id')

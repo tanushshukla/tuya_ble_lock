@@ -46,7 +46,16 @@
       "settings": {
         "title": "Bluetooth readiness and cloud reports",
         "description": "**Bluetooth readiness**\n\nSmart Life account (Tuya): {account}\n\nDevice identity: {identity}\n\nLocal key: {local}\n\nSecurity V2 key: {security}\n\nBluetooth: {bluetooth}\n\nThis snapshot uses cached data. Available keys do not prove authentication or lock state. Close without submitting to leave settings unchanged.\n\n**Cloud monitoring**\n\nView reports without saving, or turn off to remove this lock's binding and in-memory activity. Removing the last binding deletes the shared project credentials from the hub.",
-        "data": {"enabled": "Enable read-only EU cloud monitoring", "show_reports": "View private reports only (ignore setting changes)"}
+        "data": {"enabled": "Enable read-only EU cloud monitoring", "show_reports": "View private reports only (ignore setting changes)", "ble_action": "Bluetooth action (import or removal ignores cloud changes)"}
+      },
+      "ble_import": {
+        "title": "Import Security V2 keys",
+        "description": "Choose the matching official Tuya account and sign in once with your Smart Life email and password (EU service). Home Assistant saves both keys locally for this lock and reloads the hub. Backups may contain keys. The sign-in details are discarded.",
+        "data": {"entry_id": "Official Tuya account", "email": "Smart Life email", "password": "Smart Life password", "country_code": "Country calling code (digits only)"}
+      },
+      "ble_remove": {
+        "title": "Remove Security V2 keys?",
+        "description": "Submit to delete the imported pair for this lock and reload the hub. The registration and cloud monitoring settings stay unchanged."
       },
       "reports": {
         "title": "Private cloud reports",
@@ -64,6 +73,9 @@
     },
     "abort": {
       "unloaded": "Load the lock hub before configuring it.",
+      "ble_identity": "Check the lock registration and the selected official Tuya account. No keys were imported.",
+      "ble_failed": "Could not import both keys. Check the Smart Life EU sign-in details and device access.",
+      "ble_reload": "Bluetooth settings saved. Reload the hub to apply them.",
       "closed": "Report view closed. No settings changed.",
       "no_locks": "Register a B208APRO first.",
       "already_off": "Monitoring is already off.",

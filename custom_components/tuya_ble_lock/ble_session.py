@@ -20,7 +20,7 @@ from homeassistant.core import HomeAssistant
 
 from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
-from .capabilities import Capabilities, v2_material
+from .capabilities import Capabilities, imported_material, v2_material
 from .cloud_identity import resolve_device_id
 from .device_profiles import valid_address
 from .device_store import DeviceStore
@@ -92,6 +92,7 @@ class TuyaBLELockSession:
         record: dict | None = None,
         profile: dict | None = None,
         device_store: DeviceStore | None = None,
+        hub_entry=None,
     ):
         self._monitor_only = monitor_only
         self._address = (address or '').upper()
@@ -100,7 +101,9 @@ class TuyaBLELockSession:
         self._device_store = device_store
         self._profile = profile or {}
         self._generation = 0
-        self._requires_v2 = False
+        self._hub_entry = hub_entry
+        self.provisioned = monitor_only and self._address in self._ble_bindings
+        self._requires_v2 = self.provisioned
         self._login_flag = SEC_LOGIN_KEY
         self._session_flag = SEC_SESSION_KEY
         self._pending_monitor_io: asyncio.Task | None = None
@@ -137,17 +140,27 @@ class TuyaBLELockSession:
         return self._requires_v2
 
     @property
+    def _ble_bindings(self):
+        return getattr(self._hub_entry, 'data', {}).get('ble_bindings', {})
+
+    @property
     def missing_v2_account(self) -> bool:
+        if self.provisioned:
+            row = self._ble_bindings.get(self._address)
+            return not isinstance(row, dict) or not row.get('entry_id')
         entry_id = self._record.get('tuya_entry_id')
         return self._requires_v2 and not (isinstance(entry_id, str) and entry_id.strip())
 
     def _v2_material(self) -> bytes | None:
-        if self.missing_v2_account or self._device_store is None:
+        if self.missing_v2_account or self._device_store is None or (
+                not self.provisioned and not self._record.get('tuya_entry_id')):
             return None
         devices = self._device_store.devices
         if not isinstance(devices, dict) or devices.get(self._address) != self._record:
             return None
         entries = self._hass.config_entries.async_entries('tuya')
+        if self.provisioned:
+            return imported_material(entries, devices, self._address, self._ble_bindings.get(self._address))
         try:
             device_id = resolve_device_id(entries, devices, self._address, self._record['tuya_entry_id'])
         except ValueError:
@@ -414,6 +427,7 @@ class TuyaBLELockSession:
         """True only for a live, acknowledged monitor connection."""
         return bool(self._monitor_only and self.is_connected and self._client
                     and (not self._requires_v2 or self._session_flag == SEC_V2_SESSION)
+                    and (not self.provisioned or self._v2_material() is not None)
                     and self._client.is_connected and self._session_key
                     and self._capabilities.allows('ble', 'read'))
 
