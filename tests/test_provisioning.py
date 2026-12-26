@@ -100,6 +100,30 @@ def test_h01_import_rejects_other_product_and_never_uses_classic(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('removed', [False, True])
+def test_h01_sdk_keys_never_replace_explicit_import(tmp_path, removed):
+    async def run():
+        async with cloud_options(tmp_path, sibling_product='wzgi63aj') as s:
+            address = list(s.records)[1]
+            for entry in s.accounts:
+                entry.data = {'token_info': {'uid': UID}}
+                entry.runtime_data.manager.device_map['offline1'].sec_key = PAIR['sec_key']
+            if removed:
+                mobile = client(device_id='offline1', uuid=s.records[address]['uuid'], product_id='wzgi63aj')
+                with patch(CLIENT, return_value=mobile):
+                    await s.ce.options.async_configure(await form(s, mac=address), LOGIN.copy())
+                assert s.entry.runtime_data.coordinators[address]._session.can_persist
+                await s.ce.options.async_configure(await form(s, 'remove', address), {})
+            session = s.entry.runtime_data.coordinators[address]._session
+            session._ble_device = NS(address=address, name='Fixture')
+            with patch('custom_components.tuya_ble_lock.ble_session.establish_connection',
+                       new=AsyncMock(side_effect=ConnectionError)) as connect:
+                assert not await session.async_connect()
+                connect.assert_not_awaited()
+                assert session.failure_stage == 'security v2 credentials'
+    asyncio.run(run())
+
+
 def test_monitor_persistence(tmp_path):
     from homeassistant.helpers import entity_registry as er
     from custom_components.tuya_ble_lock.switch import TuyaBLEPersistentConnectionSwitch

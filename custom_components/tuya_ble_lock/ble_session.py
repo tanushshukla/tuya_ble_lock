@@ -156,6 +156,8 @@ class TuyaBLELockSession:
         return self._requires_v2 and not (isinstance(entry_id, str) and entry_id.strip())
 
     def _v2_material(self) -> bytes | None:
+        if self._record.get('product_id') == H01 and not self.provisioned:
+            return None
         if self.missing_v2_account or self._device_store is None or (
                 not self.provisioned and not self._record.get('tuya_entry_id')):
             return None
