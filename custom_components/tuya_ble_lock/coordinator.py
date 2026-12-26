@@ -357,7 +357,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._idle_timer.cancel()
         if self._expiry_timer:
             self._expiry_timer.cancel()
-        await self._stop_background_tasks()
+        await self._stop_background_tasks(self._keepalive_task, self._listener_task)
 
         async with self._op_lock:
             if self._closed:
@@ -366,8 +366,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             await self._session.async_disconnect()
             self._closed = True
 
-    async def _stop_background_tasks(self) -> None:
-        tasks = [task for task in (self._keepalive_task, self._listener_task)
+    async def _stop_background_tasks(self, *candidates: asyncio.Task | None) -> None:
+        tasks = [task for task in candidates
                  if task and not task.done() and task is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
@@ -392,8 +392,14 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                         self._start_listener()
                     self._start_keepalive()
                 else:
-                    await self._stop_background_tasks()
+                    # Keepalive can hold the operation lock or initiate disable itself.
+                    await self._stop_background_tasks(self._keepalive_task)
                     async with self._op_lock:
+                        # An in-flight refresh may have renewed both while we waited.
+                        if self._idle_timer is not None:
+                            self._idle_timer.cancel()
+                            self._idle_timer = None
+                        await self._stop_background_tasks(self._listener_task)
                         if not self._stopping:
                             await self._session.async_disconnect()
                             self._publish_transport()

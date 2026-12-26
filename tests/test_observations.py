@@ -272,6 +272,50 @@ def test_ordered_ble_batch_keeps_last_valid_sample_per_field():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('refresh', ['async_one_shot_status', '_async_update_data'])
+def test_disable_drains_refresh_listener_and_deadline(refresh):
+    async def run():
+        c, session, _ = monitor()
+        session.can_persist = session.authenticated = session.is_connected = True
+        session.async_connect_single_attempt.return_value = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def collect(**kwargs):
+            entered.set()
+            await release.wait()
+            return []
+
+        session._collect.side_effect = collect
+        await c.async_set_persistent_connection(True)
+        original = c._listener_task
+        task = asyncio.create_task(getattr(c, refresh)())
+        await asyncio.wait_for(entered.wait(), 1)
+        disable = asyncio.create_task(c.async_set_persistent_connection(False))
+        await asyncio.wait_for(asyncio.gather(c._keepalive_task, return_exceptions=True), 1)
+        assert not c.persistent_connection and not disable.done()
+        deadlines = []
+        reset = c._reset_idle_timer
+
+        def capture_deadline():
+            reset()
+            deadlines.append(c._idle_timer)
+
+        with patch.object(c, '_reset_idle_timer', capture_deadline):
+            release.set()
+            await task
+        deadline, = deadlines
+        await asyncio.wait_for(disable, 1)
+        assert original.done() and c._listener_task.done()
+        assert deadline.cancelled() and c._idle_timer is None
+        session.async_disconnect.assert_awaited_once()
+        # Simulate an already queued expiry after a new connection starts.
+        session.is_connected = True
+        await c._idle_disconnect(deadline)
+        session.async_disconnect.assert_awaited_once()
+        await c.async_shutdown()
+    asyncio.run(run())
+
+
 def test_monitor_reconnect_backoff_and_unload():
     async def run():
         c, session, _ = monitor()
