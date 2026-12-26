@@ -42,9 +42,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 
 class MotorLock(TuyaBLELockEntity, LockEntity):
-    """B208APRO and H01: state comes only from the lock's own motor reports."""
+    """B208APRO and H01: state comes only from the lock's own recent motor reports."""
 
     _attr_name = None
+    _attr_assumed_state = True  # Offer Lock and Unlock whatever the last report said.
     _attr_is_locking = False
     _attr_is_unlocking = False
 

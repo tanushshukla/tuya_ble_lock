@@ -3,16 +3,20 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from datetime import timedelta
 import hashlib
 import struct
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
+from homeassistant.config_entries import UnknownEntry
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.tuya_ble_lock import DOMAIN, ble_protocol as wire, ble_session as ble, control, dispatch
+from custom_components.tuya_ble_lock import (
+    DOMAIN, ble_protocol as wire, ble_session as ble, control, coordinator, dispatch,
+)
 from custom_components.tuya_ble_lock.ble_session import TuyaBLELockSession
 from custom_components.tuya_ble_lock.const import (
     CMD_DEVICE_INFO, CMD_DP_REPORT_V4, CMD_DP_WRITE_V4, CMD_PAIR, SEC_V2_LOGIN, SEC_V2_SESSION,
@@ -260,4 +264,91 @@ def test_only_commands_may_write(tmp_path):
                 with pytest.raises(ValueError):
                     await h.c._session.async_control(action, key)
             assert h.lock.commands == []
+    asyncio.run(run())
+
+
+def test_codes_are_deleted_with_their_lock(tmp_path):
+    async def run():
+        async with home(tmp_path) as h:
+            entry, keys = h.c._entry, h.c.control_keys
+            row = dict(keys._rows[h.mac])
+            other = 'AA:BB:CC:DD:EE:0F'
+            await keys._store.async_save({h.mac: row, other: row})
+            fresh = ControlKeys(h.hass, entry)
+            await fresh.async_load()
+            assert fresh.get(h.mac, h.c.device_id) == KEY
+            assert list(await fresh._store.async_load()) == [h.mac]
+
+            device_id = h.c.device_id
+            data = {k: v for k, v in entry.data.items() if k != 'ble_bindings'}
+
+            async def removed_meanwhile(_):
+                h.hass.config_entries.async_update_entry(entry, data=data)
+                return shadow(reply(code=b'11112222'))
+            h.api.shadow.side_effect = removed_meanwhile
+            assert await fresh.async_refresh(h.mac, device_id) is False
+            assert fresh.get(h.mac, device_id) == KEY  # The late answer was not stored.
+
+            await fresh.async_load()
+            assert fresh.get(h.mac, device_id) is None
+            assert await fresh._store.async_load() == {}
+    asyncio.run(run())
+
+
+def test_removing_the_hub_deletes_the_codes(tmp_path):
+    left = []
+
+    async def run():
+        async with home(tmp_path) as h:
+            entry, keys = h.c._entry, h.c.control_keys
+            await keys._store.async_save(keys._rows)
+            left.append(await ControlKeys(h.hass, entry)._store.async_load())
+            await h.hass.config_entries.async_remove(entry.entry_id)
+            left.append(await ControlKeys(h.hass, entry)._store.async_load())
+    with pytest.raises(UnknownEntry):  # The fixture then unloads the hub this test removed.
+        asyncio.run(run())
+    assert left[0] and left[1:] == [None]
+
+
+def test_old_position_becomes_unknown_and_stays_controllable(tmp_path):
+    async def run():
+        async with home(tmp_path) as h:
+            old = coordinator.STATE_LIFETIME * 2
+
+            def expire():
+                h.c.state['ble_motor_received'] -= old
+                h.c._recheck_state()
+
+            await h.call('lock')
+            expire()
+            await h.hass.async_block_till_done()
+            assert h.state() == 'locked' and h.c._state_timer  # The open connection reports changes.
+
+            await h.c._session.async_disconnect()
+            h.c._recheck_state()
+            assert h.state() == 'unknown' and h.c._state_timer is None
+
+            assert await h.c._session.async_connect()  # Reconnecting alone proves nothing.
+            assert h.c.locked is None
+            entity_id = er.async_get(h.hass).async_get_entity_id('lock', DOMAIN, f'{h.mac}_lock')
+            assert h.hass.states.get(entity_id).attributes['assumed_state'] is True
+            for action, state in (('unlock', 'unlocked'), ('lock', 'locked')):
+                await h.c._session.async_disconnect()
+                expire()
+                assert h.state() == 'unknown'
+                await h.call(action)
+                assert h.state() == state
+    asyncio.run(run())
+
+
+def test_position_expires_by_itself(tmp_path):
+    async def run():
+        async with home(tmp_path) as h:
+            with patch.object(coordinator, 'STATE_LIFETIME', timedelta(seconds=0.3)):
+                await h.call('unlock')
+                await h.c._session.async_disconnect()
+                h.c._watch_state()
+                assert h.state() == 'unlocked'
+                await asyncio.sleep(0.5)
+                assert h.state() == 'unknown'
     asyncio.run(run())

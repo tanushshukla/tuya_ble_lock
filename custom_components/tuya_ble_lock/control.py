@@ -97,8 +97,21 @@ class ControlKeys:
         self._rows: dict = {}
 
     async def async_load(self) -> None:
+        """Drop codes of locks that are no longer bound. Every binding change reloads the hub."""
         rows = await self._store.async_load()
-        self._rows = rows if isinstance(rows, dict) else {}
+        rows = rows if isinstance(rows, dict) else {}
+        self._rows = {mac: row for mac, row in rows.items()
+                      if isinstance(row, dict) and self._bound(mac, row.get('device_id'))}
+        if self._rows != rows:
+            await self._store.async_save(self._rows)
+
+    async def async_remove(self) -> None:
+        self._rows = {}
+        await self._store.async_remove()
+
+    def _bound(self, mac: str, device_id: str | None) -> bool:
+        binding = self._entry.data.get('ble_bindings', {}).get(mac)
+        return isinstance(binding, dict) and bool(device_id) and binding.get('device_id') == device_id
 
     @property
     def _project(self) -> dict | None:
@@ -129,7 +142,7 @@ class ControlKeys:
         except (CloudError, ValueError) as exc:
             _LOGGER.warning('Unlock code unavailable (%s)', getattr(exc, 'kind', 'no successful Smart Life unlock'))
             return False
-        if key == self.get(mac, device_id):
+        if not self._bound(mac, device_id) or key == self.get(mac, device_id):
             return False
         self._rows[mac] = dict(device_id=device_id, peripheral=key.peripheral, code=key.code.hex())
         await self._store.async_save(self._rows)

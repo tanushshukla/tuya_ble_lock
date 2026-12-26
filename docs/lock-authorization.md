@@ -17,8 +17,11 @@ models use the same data points from Tuya's
 | Unlock | 71 `ble_unlock_check` | Phone number, lock number, code, action, time | The reply matches the request and reports result `0` |
 
 DP47 `lock_motor_state` reports the mechanism: `1` unlocked, `0` locked. The
-lock entity follows the newest report. It cannot show whether the door is
-closed.
+lock entity shows the newest report while the connection that delivered it is
+open, and otherwise for five minutes. After that it shows **Unknown**, because a
+sleeping lock cannot report a fingerprint, key or handle use. Lock and Unlock
+work in every state. Automations must treat Unknown as neither locked nor
+unlocked. The state never shows whether the door is closed.
 
 ## Unlock code
 
@@ -31,6 +34,8 @@ Tuya Developer project ([`control.py`](../custom_components/tuya_ble_lock/contro
 - The values are kept in `.storage/tuya_ble_lock.control.<entry_id>`, so Unlock
   keeps working without internet. Anyone with this file and the Bluetooth keys
   could open the door. Protect backups and never post storage files.
+- Removing a lock's Bluetooth keys deletes its code on the next hub load.
+  Removing the hub deletes the file. Older backups still contain it.
 - Pairing a lock again changes the code. If the lock refuses the stored code,
   Home Assistant reads the current one and tries once more.
 

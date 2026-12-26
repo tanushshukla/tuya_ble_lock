@@ -32,6 +32,10 @@ IDLE_DISCONNECT_SECONDS = 60
 # Cooldown: don't retry connection if last failure was within this window
 CONNECT_COOLDOWN_SECONDS = 600  # 10 minutes
 
+# A sleeping lock cannot report a fingerprint, key or handle, so its last position goes stale
+STATE_LIFETIME = timedelta(minutes=5)
+STATE_RECHECK_SECONDS = 60
+
 
 class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def __init__(
@@ -80,6 +84,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         self._monitor = profile.get('monitor_only', False)
         self._expiry_timer: asyncio.TimerHandle | None = None
+        self._state_timer: asyncio.TimerHandle | None = None
+        self._motor_link = None  # Session key (new per handshake) behind the last motor report
         if self._monitor:
             self._persistence_lock = asyncio.Lock()
             self.dispatcher = Dispatcher(self)
@@ -138,14 +144,44 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     async def async_refresh_control_key(self) -> bool:
         return await self.control_keys.async_refresh(self._mac, self.device_id)
 
-    @property
-    def locked(self) -> bool | None:
-        """Motor position from the newest report. Says nothing about the door itself."""
+    def _motor_state(self) -> tuple[int | None, timedelta]:
+        """Newest motor report and how much longer it counts as current without a connection."""
         value, seen = self.state['ble_motor_report'], self.state['ble_motor_received']
         cloud = self.evidence.report('motor_report')
+        live = (self._motor_link is not None and self._session.authenticated
+                and self._session._session_key is self._motor_link)
         if cloud and cloud.source == 'developer' and (seen is None or cloud.observed_at > seen):
-            value = cloud.value
+            value, seen, live = cloud.value, cloud.observed_at, False
+        if value is None:
+            return None, timedelta()
+        left = seen + STATE_LIFETIME - datetime.now(UTC)
+        return (value if live or left > timedelta() else None), left
+
+    @property
+    def locked(self) -> bool | None:
+        """Recent motor position, else None. Says nothing about the door itself."""
+        value, _ = self._motor_state()
         return None if value is None else value == 0
+
+    @callback
+    def _watch_state(self) -> None:
+        """Publish the moment a position stops being current. A dropped link sends no event."""
+        if self._state_timer:
+            self._state_timer.cancel()
+            self._state_timer = None
+        value, left = self._motor_state()
+        if value is None or self._stopping:
+            return
+        delay = left.total_seconds()
+        self._state_timer = self.hass.loop.call_later(
+            delay if delay > 0 else STATE_RECHECK_SECONDS, self._recheck_state)
+
+    @callback
+    def _recheck_state(self) -> None:
+        self._state_timer = None
+        if not self._stopping:
+            self.async_update_listeners()
+            self._watch_state()
 
     @callback
     def on_tuya_report(self, report: dict) -> None:
@@ -199,6 +235,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self.evidence.accept(report)
             values.setdefault((report.field, report.observed_at), set()).add(report.value)
         self._sync_reports()
+        self._watch_state()
         return ({field for field, _ in values} == REPORT_TIMES.keys()
                 and all(len(group) == 1 for group in values.values()))
 
@@ -266,6 +303,9 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 changed |= self.evidence.accept(Observation(
                     self._mac, 'ble', key, value, None, received,
                 ))
+            if 'motor_report' in latest:
+                self._motor_link = getattr(self._session, '_session_key', None)
+                self._watch_state()
             if latest:
                 self._sync_reports()
                 self._publish_transport(contact=changed)
@@ -389,6 +429,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._idle_timer.cancel()
         if self._expiry_timer:
             self._expiry_timer.cancel()
+        if self._state_timer:
+            self._state_timer.cancel()
         await self._stop_background_tasks(self._keepalive_task, self._listener_task)
 
         async with self._op_lock:
