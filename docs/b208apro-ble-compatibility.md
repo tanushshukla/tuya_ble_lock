@@ -15,7 +15,7 @@ The following comparisons use pinned revisions. A text scan for `ICCSSI`, `B208A
 
 ## Security and deployment boundaries
 
-The experimental `feature/b208apro-security-v2` branch contains a separate reconnect implementation. Its synthetic checks require a matching credential pair on a single selected account. The reporting branch has no supported source for that pair. A matching advertisement can rule out a classic login; it cannot authenticate a session. Detecting the requirement should stop incompatible attempts without writing to the device or prompting for a new pairing.
+The 0.4.0 beta includes experimental reconnect support from `feature/b208apro-security-v2`. It requires a matching credential pair on a single explicitly selected Bluetooth account. The pilot's official account cache did not supply that pair. A matching advertisement can rule out a classic login; it cannot authenticate a session. Without the required credentials the monitor stops before attempting V2 authentication. Keep existing registrations in place.
 
 Keep the Smart Life binding and the existing Home Assistant entry. Installing multiple integrations that discover the same peripheral can lead to competing connections. The two `ha_tuya_ble` projects also share the `tuya_ble` domain. No additional component, private mobile login, patched app or credential store is part of this change.
 
