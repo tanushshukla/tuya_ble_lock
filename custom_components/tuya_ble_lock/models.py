@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .coordinator import TuyaBLELockCoordinator
     from .credential_store import CredentialStore
     from .device_store import DeviceStore
+    from .directory import Directory
     from .sharing import SharingAdapter
 
 
@@ -29,6 +30,7 @@ class TuyaBLELockData:
     cloud_flows: dict[str, Callable[[str | None], None]] = field(default_factory=dict)
     cloud_platforms: list[Callable[[str], Awaitable[None]]] = field(default_factory=list)
     cloud_tasks: set[asyncio.Task] = field(default_factory=set)
+    directory: Directory | None = None
 
 
 @dataclass

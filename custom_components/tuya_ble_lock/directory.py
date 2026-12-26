@@ -1,0 +1,170 @@
+"""Private household names and local intentions, independent of lock credentials."""
+
+import asyncio
+from copy import deepcopy
+import json
+import logging
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from homeassistant.helpers.storage import Store
+
+_LOGGER = logging.getLogger(__name__)
+_FIELDS = {
+    'create': {'op', 'name'},
+    'rename': {'op', 'member_id', 'name'},
+    'delete': {'op', 'member_id'},
+    'assign': {'op', 'member_id', 'target'},
+    'unlink': {'op', 'assignment_id'},
+}
+
+
+class DirectoryStore:
+    """Check the envelope before HA can move corrupt files or auto-migrate."""
+
+    def __init__(self, hass, key):
+        self.hass = hass
+        self.key = key
+
+    def _read_disk(self):
+        try:
+            envelope = json.loads(Path(self._store.path).read_bytes())
+        except FileNotFoundError:
+            return None
+        if (envelope['version'] != 1 or envelope.get('minor_version', 1) != 1
+                or envelope['key'] != self.key or not isinstance(envelope['data'], dict)):
+            raise ValueError('Invalid directory storage')
+        return envelope['data']
+
+    async def async_load(self):
+        self._store = Store(self.hass, 1, self.key, private=True, atomic_writes=True)
+        expected = await self.hass.async_add_executor_job(self._read_disk)
+        data = await self._store.async_load()
+        if data != expected:
+            raise ValueError('Directory storage unavailable')
+        return data
+
+    async def async_save(self, data):
+        # Store can log a write failure and return normally.
+        await self._store.async_save(data)
+        if await self.hass.async_add_executor_job(self._read_disk) != data:
+            raise OSError('Directory save failed')
+
+
+def _valid_id(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value)
+
+
+def _name(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 100 or not value.strip().isprintable():
+        raise ValueError('Invalid display name')
+    return value.strip()
+
+
+def _validate(data):
+    if (not isinstance(data, dict) or data.keys() != {'revision', 'members', 'assignments'}
+            or type(data['revision']) is not int or data['revision'] < 0
+            or not isinstance(data['members'], list) or not isinstance(data['assignments'], list)):
+        raise ValueError('Invalid directory')
+    members = set()
+    for row in data['members']:
+        if (not isinstance(row, dict) or row.keys() != {'member_id', 'name'}
+                or not _valid_id(row['member_id']) or row['member_id'] in members
+                or _name(row['name']) != row['name']):
+            raise ValueError('Invalid member')
+        members.add(row['member_id'])
+    assignments = set()
+    links = set()
+    for row in data['assignments']:
+        if (not isinstance(row, dict) or row.keys() != {'assignment_id', 'member_id', 'target'}
+                or not _valid_id(row['assignment_id']) or row['assignment_id'] in assignments
+                or not _valid_id(row['target']) or row['member_id'] not in members
+                or (row['member_id'], row['target']) in links):
+            raise ValueError('Invalid assignment')
+        assignments.add(row['assignment_id'])
+        links.add((row['member_id'], row['target']))
+
+
+class Directory:
+    """Serialize local edits. Only the backend can issue or retire registrations."""
+
+    def __init__(self, store):
+        self._store = store
+        self._lock = asyncio.Lock()
+        self._targets: set[str] = set()
+        self._data = {'revision': 0, 'members': [], 'assignments': []}
+        self.editable = False
+
+    def register(self) -> str:
+        """Issue once per proven registration lifetime; never restore by address."""
+        target = uuid4().hex
+        self._targets.add(target)
+        return target
+
+    def invalidate(self, target: str) -> None:
+        self._targets.discard(target)
+
+    def is_registered(self, target: str) -> bool:
+        return isinstance(target, str) and target in self._targets
+
+    async def async_load(self) -> None:
+        async with self._lock:
+            self.editable = False
+            self._targets.clear()
+            try:
+                data = await self._store.async_load()
+                if data is None:
+                    data = {'revision': 0, 'members': [], 'assignments': []}
+                _validate(data)
+            except Exception:
+                _LOGGER.error('Household directory unavailable; editing disabled')
+                return
+            self._data = deepcopy(data)
+            self.editable = True
+
+    def snapshot(self) -> dict:
+        return deepcopy(self._data)
+
+    async def async_apply(self, revision: int, change: dict) -> dict:
+        async with self._lock:
+            if not self.editable or type(revision) is not int or revision != self._data['revision']:
+                raise ValueError('Directory unavailable or stale revision')
+            if (not isinstance(change, dict) or not isinstance(change.get('op'), str)
+                    or change.keys() != _FIELDS.get(change['op'])):
+                raise ValueError('Invalid change')
+            data = self.snapshot()
+            self._apply(data, change)
+            _validate(data)
+            data['revision'] += 1
+            await self._store.async_save(data)
+            self._data = data
+            return self.snapshot()
+
+    def _apply(self, data, change):
+        members, links = data['members'], data['assignments']
+        op = change['op']
+        if op == 'create':
+            members.append({'member_id': uuid4().hex, 'name': _name(change['name'])})
+            return
+        if op == 'unlink':
+            for link in links:
+                if link['assignment_id'] == change['assignment_id']:
+                    links.remove(link)
+                    return
+            raise ValueError('Unknown assignment')
+        member_id = change['member_id']
+        member = next((row for row in members if row['member_id'] == member_id), None)
+        if member is None:
+            raise ValueError('Unknown member')
+        if op == 'rename':
+            member['name'] = _name(change['name'])
+        elif op == 'delete':
+            if any(link['member_id'] == member_id for link in links):
+                raise ValueError('Member still linked')
+            members.remove(member)
+        elif op == 'assign':
+            if not self.is_registered(change['target']):
+                raise ValueError('Unknown registration')
+            links.append({'assignment_id': uuid4().hex, 'member_id': member_id,
+                          'target': change['target']})

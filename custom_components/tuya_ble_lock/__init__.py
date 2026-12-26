@@ -27,6 +27,7 @@ from .const import (
 from .credential_store import CredentialStore
 from .cloud_monitor import build_monitors
 from .device_store import DeviceStore
+from .directory import Directory, DirectoryStore
 from .device_profiles import MONITOR_PRODUCTS, async_load_profile
 from .models import TuyaBLELockData
 from .sharing import SharingAdapter
@@ -207,6 +208,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN]["credential_store"] = cred_store
     credential_store = hass.data[DOMAIN]["credential_store"]
 
+    directory = Directory(DirectoryStore(hass, f'{DOMAIN}.directory.{entry.entry_id}'))
+    await directory.async_load()
+
     # Register hub device in device registry
     dev_reg = dr.async_get(hass)
     dev_reg.async_get_or_create(
@@ -284,6 +288,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime_data = TuyaBLELockData(
         device_store=device_store,
         credential_store=credential_store,
+        directory=directory,
         coordinators=coordinators,
         sharing=sharing,
         platforms=platforms,
