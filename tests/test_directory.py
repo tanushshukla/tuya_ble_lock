@@ -1,6 +1,7 @@
 """Offline tests for the hub's local household directory."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -62,6 +63,9 @@ def test_atomic_edits():
         with pytest.raises(OSError):
             await directory.async_apply(0, CREATE)
         assert directory.snapshot() == before
+        assert not directory.editable
+        await directory.async_load()
+        assert directory.editable
 
         async def save(data):
             await asyncio.sleep(0)
@@ -73,6 +77,69 @@ def test_atomic_edits():
         assert directory.snapshot()['revision'] == 1
         with pytest.raises(ValueError):
             await directory.async_apply(0, CREATE)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('field', ['version', 'minor_version'])
+@pytest.mark.parametrize('value', [True, 1.0, None])
+def test_invalid_envelope_version(tmp_path, field, value):
+    async def run():
+        async with installation(tmp_path) as (_, entry, _, _):
+            directory = entry.runtime_data.directory
+            await directory.async_apply(0, CREATE)
+            path = tmp_path / '.storage' / f'tuya_ble_lock.directory.{entry.entry_id}'
+            envelope = json.loads(path.read_bytes())
+            if value is None:
+                del envelope[field]
+            else:
+                envelope[field] = value
+            malformed = json.dumps(envelope)
+            path.write_text(malformed)
+            await directory.async_load()
+            assert not directory.editable
+            assert path.read_text() == malformed
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_uncertain_save_requires_reload(tmp_path, cancel):
+    async def run():
+        async with installation(tmp_path) as (_, entry, _, _):
+            directory = entry.runtime_data.directory
+            before = directory.snapshot()
+            path = tmp_path / '.storage' / f'tuya_ble_lock.directory.{entry.entry_id}'
+            store = directory._store
+            save = store._store.async_save
+            written = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def pause_after_write(data):
+                await save(data)
+                written.set()
+                await finish.wait()
+
+            if cancel:
+                with patch.object(store._store, 'async_save', pause_after_write):
+                    edit = asyncio.create_task(directory.async_apply(0, CREATE))
+                    await asyncio.wait_for(written.wait(), timeout=5)
+                    edit.cancel()
+                    await asyncio.sleep(0)
+                    finish.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await edit
+            else:
+                with patch.object(store, '_read_disk', side_effect=OSError), pytest.raises(OSError):
+                    await directory.async_apply(0, CREATE)
+            persisted = json.loads(path.read_bytes())['data']
+            assert persisted['revision'] == 1
+            assert directory.snapshot() == before
+            assert not directory.editable
+            with pytest.raises(ValueError):
+                await directory.async_apply(0, CREATE)
+            await directory.async_load()
+            assert directory.editable
+            assert directory.snapshot() == persisted
+            assert (await directory.async_apply(1, CREATE))['revision'] == 2
     asyncio.run(run())
 
 

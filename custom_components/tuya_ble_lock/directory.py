@@ -32,7 +32,9 @@ class DirectoryStore:
             envelope = json.loads(Path(self._store.path).read_bytes())
         except FileNotFoundError:
             return None
-        if (envelope['version'] != 1 or envelope.get('minor_version', 1) != 1
+        if (not isinstance(envelope, dict)
+                or any(type(envelope.get(key)) is not int or envelope[key] != 1
+                       for key in ('version', 'minor_version'))
                 or envelope['key'] != self.key or not isinstance(envelope['data'], dict)):
             raise ValueError('Invalid directory storage')
         return envelope['data']
@@ -47,7 +49,14 @@ class DirectoryStore:
 
     async def async_save(self, data):
         # Store can log a write failure and return normally.
-        await self._store.async_save(data)
+        # Cancellation cannot stop an executor write. Keep the directory lock
+        # until it settles so a reload cannot race the file replacement.
+        write = asyncio.create_task(self._store.async_save(data))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.gather(write, return_exceptions=True)
+            raise
         if await self.hass.async_add_executor_job(self._read_disk) != data:
             raise OSError('Directory save failed')
 
@@ -137,7 +146,13 @@ class Directory:
             self._apply(data, change)
             _validate(data)
             data['revision'] += 1
-            await self._store.async_save(data)
+            try:
+                await self._store.async_save(data)
+            except (Exception, asyncio.CancelledError):
+                # Disk may already contain this edit. Only async_load can
+                # establish a safe revision for the next writer.
+                self.editable = False
+                raise
             self._data = data
             return self.snapshot()
 
