@@ -109,6 +109,7 @@ class Directory:
         self._store = store
         self._lock = asyncio.Lock()
         self._targets: set[str] = set()
+        self._registrations: dict[str, str] = {}
         self._data = {'revision': 0, 'members': [], 'assignments': []}
         self.editable = False
 
@@ -139,11 +140,53 @@ class Directory:
             self._data = deepcopy(data)
             self.editable = True
 
+    async def async_bind(self, identities: set[str]) -> dict[str, str]:
+        """Reconcile at hub setup. Retired identities cannot reclaim old links."""
+        async with self._lock:
+            if not self.editable:
+                return {}
+            self.editable = False
+            self._targets.clear()
+            try:
+                store = DirectoryStore(self._store.hass, self._store.key + '.registrations')
+                saved = await store.async_load()
+                if saved is None:
+                    saved = {}
+                if (any(not re.fullmatch('[0-9a-f]{64}', k) or not _valid_id(v)
+                        for k, v in saved.items()) or len(set(saved.values())) != len(saved)):
+                    raise ValueError('Invalid registrations')
+                current = {key: saved.get(key) or uuid4().hex for key in identities}
+                if current != saved:
+                    await store.async_save(current)
+            except Exception:
+                _LOGGER.error('Registration storage unavailable; editing disabled')
+                return {}
+            self._registration_store = store
+            self._registrations = current
+            self._targets = set(current.values())
+            self.editable = True
+            return current.copy()
+
+    async def async_drain(self):
+        async with self._lock:
+            self.editable = False
+            remaining = {key: value for key, value in self._registrations.items()
+                         if value in self._targets}
+            self._targets.clear()
+            if remaining != self._registrations:
+                try:
+                    await self._registration_store.async_save(remaining)
+                except Exception:
+                    _LOGGER.error('Could not persist retired registrations')
+            self._registrations = {}
+
     def snapshot(self) -> dict:
         return deepcopy(self._data)
 
-    async def async_apply(self, revision: int, change: dict) -> dict:
+    async def async_apply(self, revision: int, change: dict, *, check=None) -> dict:
         async with self._lock:
+            if check:
+                check()
             if not self.editable or type(revision) is not int or revision != self._data['revision']:
                 raise ValueError('Directory unavailable or stale revision')
             if (not isinstance(change, dict) or not isinstance(change.get('op'), str)

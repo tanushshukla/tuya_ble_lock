@@ -30,6 +30,7 @@ from .device_store import DeviceStore
 from .directory import Directory, DirectoryStore
 from .device_profiles import MONITOR_PRODUCTS, async_load_profile
 from .models import TuyaBLELockData
+from .management import Management
 from .sharing import SharingAdapter
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,12 +114,14 @@ def _platforms_for_devices(profiles: dict[str, dict]) -> list[Platform]:
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    from .management_ws import register
     from .services import async_register_services
 
     # Migrate legacy per-device entries (v1) to hub model (v2)
     await _async_migrate_legacy_entries(hass)
 
     await async_register_services(hass)
+    register(hass)
     return True
 
 
@@ -297,12 +300,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["device_store"] = device_store
 
     monitors = runtime_data.cloud_monitors
+    runtime_data.management = Management(entry)
     try:
+        await runtime_data.management.async_start()
         build_monitors(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, platforms)
         for monitor in monitors.values():
             monitor.start()
     except BaseException:
+        await runtime_data.management.async_close()
         await asyncio.gather(*(monitor.async_close() for monitor in monitors.values()))
         raise
     return True
@@ -316,6 +322,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Block new work on every lock before waiting for any one connection.
     for coordinator in data.coordinators.values():
         coordinator._stopping = True
+    if manager := getattr(data, 'management', None):
+        await manager.async_close()
     await asyncio.gather(*(
         coordinator.async_shutdown() if hasattr(coordinator, 'async_shutdown')
         else coordinator._session.async_disconnect()
