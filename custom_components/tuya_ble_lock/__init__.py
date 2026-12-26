@@ -54,12 +54,13 @@ def _register_ble_updates(hass, entry, mac, session, coordinator, monitor, devic
                 or info.device.address.upper() != address
                 or getattr(info, 'address', address).upper() != address):
             return False, False
+        was_v2 = session.requires_v2
         retire = session.observe_fd50(info.service_data.get(SERVICE_UUID, b''))
         if retire and session.missing_v2_account:
             entry.async_create_background_task(
                 hass, session.async_disconnect(), 'tuya_ble_lock_retire_classic',
             )
-        if retire or session.missing_v2_account:
+        if not was_v2 and session.requires_v2:
             coordinator._publish_transport()
         return not session.missing_v2_account, retire
 
@@ -260,7 +261,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, ble_device, login_key, virtual_id, device_uuid,
             protocol_version=protocol_version,
             monitor_only=profile.get('monitor_only', False),
-            address=mac, record=dev_data, profile=profile,
+            address=mac, record=dev_data, profile=profile, device_store=device_store,
         )
         coordinator = TuyaBLELockCoordinator(
             hass, entry, mac, device_name, dev_data, ble_device, session, profile,

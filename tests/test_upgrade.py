@@ -271,6 +271,34 @@ def test_beta_upgrade_preserves_entities(tmp_path):
     asyncio.run(run())
 
 
+def test_idle_selected_v2_latch_publishes_once_without_retry(tmp_path):
+    async def run():
+        device = SimpleNamespace(address=MAC)
+        info = SimpleNamespace(device=device, connectable=True, address=MAC,
+                               service_data={SERVICE_UUID: b'\x49\x0c\0\x08'})
+        record = dict(BETA, tuya_entry_id='chosen', device_id='offline', category='jtmspro', address=MAC)
+        with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=None),
+              patch('custom_components.tuya_ble_lock.ble_session.establish_connection',
+                    side_effect=ConnectionError) as connect):
+            async with installation(tmp_path, record, device=device) as (hass, entry, callbacks, writes):
+                await hass.async_block_till_done(wait_background_tasks=True)
+                coordinator = entry.runtime_data.coordinators[MAC]
+                assert coordinator.state['failure_stage'] == 'connect'
+                assert coordinator._session._client is None
+                assert coordinator._session._device_store is entry.runtime_data.device_store
+                callback, = callbacks
+                with (patch.object(coordinator, 'async_one_shot_status') as refresh,
+                      patch.object(coordinator, 'async_update_listeners') as publish):
+                    callback(info, None)
+                    assert coordinator.state['failure_stage'] == 'security v2 required'
+                    callback(info, None)
+                    publish.assert_called_once()
+                    refresh.assert_not_called()
+                connect.assert_awaited_once()
+                assert not writes
+    asyncio.run(run())
+
+
 def test_selected_v2_replay_preserves_route_and_attempts_once(tmp_path):
     async def run():
         device = SimpleNamespace(address=MAC)

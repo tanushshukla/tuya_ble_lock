@@ -21,7 +21,9 @@ from homeassistant.core import HomeAssistant
 from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
 from .capabilities import Capabilities, v2_material
+from .cloud_identity import resolve_device_id
 from .device_profiles import valid_address
+from .device_store import DeviceStore
 from .const import (
     SERVICE_UUID,
     WRITE_UUID,
@@ -89,10 +91,13 @@ class TuyaBLELockSession:
         address: str | None = None,
         record: dict | None = None,
         profile: dict | None = None,
+        device_store: DeviceStore | None = None,
     ):
         self._monitor_only = monitor_only
         self._address = (address or '').upper()
-        self._record = record or {}
+        # Keep the original binding independent of in-place store updates.
+        self._record = dict(record or {})
+        self._device_store = device_store
         self._profile = profile or {}
         self._generation = 0
         self._requires_v2 = False
@@ -137,9 +142,18 @@ class TuyaBLELockSession:
         return self._requires_v2 and not (isinstance(entry_id, str) and entry_id.strip())
 
     def _v2_material(self) -> bytes | None:
-        if self.missing_v2_account:
+        if self.missing_v2_account or self._device_store is None:
+            return None
+        devices = self._device_store.devices
+        if not isinstance(devices, dict) or devices.get(self._address) != self._record:
             return None
         entries = self._hass.config_entries.async_entries('tuya')
+        try:
+            device_id = resolve_device_id(entries, devices, self._address, self._record['tuya_entry_id'])
+        except ValueError:
+            return None
+        if device_id != self._record.get('device_id'):
+            return None
         return v2_material(entries, self._record, self._address, self._profile)
 
     def observe_fd50(self, data: bytes) -> bool:
@@ -497,12 +511,19 @@ class TuyaBLELockSession:
                 self._keys[SEC_V2_LOGIN] = hashlib.md5(material).digest()
                 stage = 'connect'
 
+            def check_binding():
+                nonlocal stage
+                if material and self._v2_material() != material:
+                    stage = 'security v2 credentials'
+                    raise PermissionError
+
             def disconnected(source):
                 if generation == self._generation and source is self._client:
                     self.failure_stage = 'disconnect'
                     self._invalidate_monitor()
 
             async def connect():
+                check_binding()
                 # Take ownership in the child before cancellation can interrupt
                 # the parent's await. The reconnect finally block owns cleanup.
                 self._client = await establish_connection(
@@ -528,6 +549,7 @@ class TuyaBLELockSession:
 
             if not active() or client.address.upper() != self._address:
                 raise ConnectionError
+            check_binding()
             stage = 'characteristics'
             if self._resolve_gatt_uuids() != (WRITE_UUID, NOTIFY_UUID):
                 raise ValueError
@@ -535,9 +557,7 @@ class TuyaBLELockSession:
             await self._monitor_io(client.start_notify(NOTIFY_UUID, notified), _REPLY_TIMEOUT)
             if not active():
                 raise ConnectionError
-            if material and self._v2_material() != material:
-                stage = 'security v2 credentials'
-                raise PermissionError
+            check_binding()
             stage = 'device info'
             info = await self._monitor_io(
                 self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), self._login_flag, material)
@@ -546,8 +566,7 @@ class TuyaBLELockSession:
                 raise ValueError
             stage = 'reauthentication'
             if material:
-                if self._v2_material() != material:
-                    raise PermissionError
+                check_binding()
                 self._session_key = hashlib.md5(material + info[6:12]).digest()
                 self._keys[SEC_V2_SESSION] = self._session_key
                 self._keys.pop(SEC_V2_LOGIN, None)
@@ -557,8 +576,7 @@ class TuyaBLELockSession:
             await self._monitor_io(self._monitor_exchange(CMD_PAIR, payload, self._session_flag, material))
             if not active():
                 raise ConnectionError
-            if material and self._v2_material() != material:
-                raise PermissionError
+            check_binding()
             self._capabilities = Capabilities.for_target(
                 self._record, self._address, (), self._profile,
                 ble_authenticated=True, ble_available=True,

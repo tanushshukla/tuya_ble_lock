@@ -26,10 +26,13 @@ DEVICE = SimpleNamespace(address=MAC)
 V2 = b'\x49\x0c\x00\x08' + b'x' * 8
 
 
-def make_session(device=DEVICE):
+def make_session(device=DEVICE, *, store=None):
     record = dict(address=MAC, product_id='0w6ulw3t', uuid=UUID,
                   login_key=LOGIN.hex(), virtual_id=VIRTUAL.hex())
-    return ble.TuyaBLELockSession(None, device, LOGIN, VIRTUAL, UUID, monitor_only=True,
+    if store is not None:
+        record.update(device_id=VIRTUAL.decode(), tuya_entry_id='chosen', category='jtmspro')
+        store.devices[MAC] = record
+    return ble.TuyaBLELockSession(None, device, LOGIN, VIRTUAL, UUID, monitor_only=True, device_store=store,
                                   address=MAC, record=record, profile=_load_profile_sync('0w6ulw3t'))
 
 
@@ -275,9 +278,9 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assert_cleared(session)
 
     def v2_session(self):
-        session = make_session()
+        self.store = SimpleNamespace(devices={})
+        session = make_session(store=self.store)
         target = VIRTUAL.decode()
-        session._record.update(device_id=target, tuya_entry_id='chosen', category='jtmspro')
         self.device = SimpleNamespace(id=target, uuid=UUID, product_id='0w6ulw3t', category='jtmspro',
                                       local_key='k'*16, sec_key='s'*16)
         manager = SimpleNamespace(device_map={target: self.device})
@@ -312,6 +315,59 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         assert not await session.async_connect_single_attempt()
         assert session.failure_stage == 'security v2 credentials'
         assert not self.transport.is_connected
+
+    async def test_v2_conflicting_or_stale_registration_never_connects(self):
+        for conflict in (dict(uuid=UUID), dict(device_id=VIRTUAL.decode()),
+                         dict(virtual_id=VIRTUAL.hex()), dict(address=MAC), None, 'replaced'):
+            session = self.v2_session()
+            if conflict is None:
+                self.store.devices.clear()
+            elif conflict == 'replaced':
+                self.store.devices[MAC] = dict(session._record, tuya_entry_id='other')
+            else:
+                self.store.devices['02:00:00:00:00:02'] = conflict
+            with self.subTest(conflict=conflict), patch.object(ble, 'establish_connection') as connect:
+                assert not await session.async_connect_single_attempt()
+                connect.assert_not_called()
+                assert session.failure_stage == 'security v2 credentials'
+                self.assert_cleared(session)
+
+    async def test_v2_in_place_account_replacement_requires_new_session(self):
+        session = self.v2_session()
+        self.store.devices[MAC]['tuya_entry_id'] = 'other'
+        entry, = session._hass.config_entries.async_entries('tuya')
+        entry.entry_id = 'other'
+        with patch.object(ble, 'establish_connection') as connect:
+            assert not await session.async_connect()
+            connect.assert_not_called()
+        self.assert_cleared(session)
+
+    async def test_v2_store_collision_during_connect_blocks_subscription(self):
+        session = self.v2_session()
+
+        async def collide(**kwargs):
+            self.store.devices['02:00:00:00:00:02'] = dict(uuid=UUID)
+            return await self.transport.connect(**kwargs)
+
+        with (patch.object(ble, 'establish_connection', collide),
+              patch.object(self.transport, 'start_notify') as subscribe):
+            assert not await session.async_connect()
+            subscribe.assert_not_called()
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
+
+    async def test_v2_store_collision_during_subscription_blocks_writes(self):
+        session = self.v2_session()
+
+        async def collide(uuid, callback):
+            self.store.devices = {**self.store.devices, '02:00:00:00:00:02': dict(uuid=UUID)}
+
+        with (patch.object(self.transport, 'start_notify', collide),
+              patch.object(self.transport, 'write_gatt_char') as write):
+            assert not await session.async_connect()
+            write.assert_not_called()
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
 
     async def test_v2_duplicate_account_never_connects(self):
         session = self.v2_session()
