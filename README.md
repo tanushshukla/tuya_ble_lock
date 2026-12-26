@@ -2,7 +2,7 @@
 
 This fork of [tkhadimullin/tuya_ble_lock](https://github.com/tkhadimullin/tuya_ble_lock) adds an opt-in profile for product `0w6ulw3t`. The upstream README lists the license as MIT.
 
-**Hardware status:** One B208APRO authenticated over Bluetooth using Security V2 and reconnected after a hub reload without a second sign-in. A supervised fingerprint test with phone Bluetooth off produced local activity, including a motor report. The monitor disconnects after 60 idle seconds. Continuous monitoring and both motor directions remain unverified over BLE. Cloud motor reports matched outside handle operation during supervised tests, but reports can be delayed or missing. They cannot establish current handle engagement, door position or security. Lock controls, configuration writes and credential management remain disabled for this model.
+**Hardware status:** One B208APRO authenticated over Bluetooth using Security V2 and reconnected after a Core restart without a second sign-in. With phone Bluetooth off, local motor reports matched both outside handle engagement and automatic disengagement during a supervised fingerprint test. The lock also reported its battery level. Reports can be delayed or missing and cannot establish current security or door position. Lock controls, configuration writes and credential management remain disabled for this model.
 
 **0.4.0b3 pilot:** [Bluetooth diagnostics](docs/b208apro-support.md#bluetooth-reports-and-persistent-listening) show motor and battery reports with separate receipt times. Persistent listening is optional and defaults off. Keeping the connection open can delay Smart Life access and increase battery use.
 

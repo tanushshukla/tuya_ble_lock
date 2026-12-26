@@ -116,6 +116,19 @@ first. Turning the switch off stops persistent listening and requests a
 disconnect. Wait for the connection to close before using Smart Life nearby.
 A radio outage or reconnect delay can still leave gaps.
 
+### Hardware verification in 0.4.0b3
+
+One lock reauthenticated after a Core restart using its saved pair. Bluetooth
+reported battery and motor values. During a supervised fingerprint test with
+phone Bluetooth off, the motor sensor showed 0 → 1 → 0. The operator confirmed
+outside handle engagement followed by automatic disengagement. No cloud sync
+occurred during those changes. A repeated battery value advanced its receipt
+time. This establishes reporting for the tested lock only.
+
+In a separate short trial, enabling persistence kept the connection authenticated
+past the normal idle deadline. Switching it off disconnected the lock. Long-term
+reliability, battery impact and concurrent operation across locks remain untested.
+
 ## Optional EU cloud monitoring
 
 Monitoring through the developer API starts **off**. In Settings → Devices &
@@ -247,7 +260,7 @@ handshake alone. A local report can lack an event timestamp; check the raw
 report separately from dated cloud history. No control authority follows from
 successful authentication.
 
-During a supervised fingerprint test with phone Bluetooth off, the operator
+In the earlier 0.4.0b2 fingerprint test with phone Bluetooth off, the operator
 confirmed outside handle engagement and automatic disengagement. While BLE
 was authenticated, a local motor report conflicted with older cloud data and
 the monitor withdrew the historical value. A second local contact followed
