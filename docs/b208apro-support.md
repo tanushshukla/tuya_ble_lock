@@ -30,10 +30,11 @@ entry ID; a matching entry alone cannot prove continuing user permission.
 ## BLE session limits
 
 When a matching connectable FD50 advertisement indicates a bound v4 lock with
-Security V2 enabled, the monitor reports `security v2 required` and stops
-classic BLE work for that session. Advertising V2 support alone does not trigger
-this guard. The monitor does not implement V2 authentication. Reloading the
-entry starts a new session and checks the available advertisement again.
+Security V2 enabled, the monitor stops classic BLE work for that session.
+`security v2 required` can indicate an interrupted classic exchange. Subsequent
+connections use experimental V2 authentication only, with no classic fallback.
+Advertising V2 support alone does not trigger this guard. Reloading the entry
+starts a new session and checks the available advertisement again.
 
 The monitor waits up to six seconds for notification subscription. On timeout,
 it reports `subscribe`, invalidates the session and skips retries. It then
@@ -55,7 +56,10 @@ to Bluetooth. Without either selection, the check skips account lookup.
 means the selected account cache lacks that key; **Not checked** means there
 was insufficient information to assess it. **Available** describes the format
 of cached material. Only a live authenticated session establishes BLE contact.
-This build cannot authenticate a Security V2 lock even if both keys are present.
+Legacy registrations cannot attempt V2 authentication, even when a cloud
+account shows both keys. With an explicit Bluetooth account selection and
+both keys available, authentication remains unverified until the lock replies
+and the monitor validates the exchange.
 
 ## Optional EU cloud monitoring
 
@@ -153,6 +157,32 @@ check coverage and timestamps before relying on any retained report.
 
 ## Bound BLE reconnect
 
+### Experimental Security V2 reconnect (tested offline only)
+
+The pilot lock advertised a bound FD50 v4 identity with Security V2 enabled.
+The [TuyaOS frame control implementation](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_main.c#L736-L775)
+distinguishes support from enablement. The monitor remembers enablement for the
+session object's lifetime and retires an existing classic connection. With no
+explicit account selection or no matching credential pair, the failure stage
+is `security v2 credentials`. Refresh cannot provision credentials.
+
+With a matching selected account, the experimental path uses the two keys from
+the same runtime device following [TuyaOpen](https://github.com/tuya/TuyaOpen/blob/cd3b764643ba2b3f797dec8b4629b083cc081da1/src/tuya_cloud_service/ble/ble_cryption.c#L62-L78).
+It requires a bound device-info response and correlated, single-byte already-bound
+reply (2) under the V2 session flag. See the [reference firmware](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_data_handler.c#L1088-L1093).
+No new credentials are persisted. Synthetic transports demonstrate the expected
+exchange and filtering only. In the pilot, both the official Tuya device cache
+and the [Sharing SDK](https://github.com/tuya/tuya-device-sharing-sdk) individual
+device-detail response lacked a nonempty `sec_key`, `secKey`, `security_key` or
+`securityKey` field. The separate read-only diagnostic verified the device ID,
+UUID, product, category and local key matched before reporting absence. This
+finding applies to the tested account and device. It does not establish what
+other Tuya clients can access. No authenticated hardware result or control
+permission has been established. Repeating the same refresh cannot supply
+the missing credential.
+
+### Classic exchange
+
 Tuya's [Device Pairing](https://developer.tuya.com/en/docs/iot-device-dev/bluetooth_software_map_bt_bonding?id=Kcmeabmo402en)
 and [Bluetooth lock reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
 require a prior binding and a key exchange before secure communication. A link
@@ -181,7 +211,8 @@ Home Assistant's dispatcher to the same per-device update signal as the
 official Tuya entities. Hub unload removes the listener. An update or route
 check revalidates the selected account and device; loss of the binding detaches
 the listener. If Tuya was absent or the binding was lost, a hub reload is
-needed to subscribe again after resolving the issue. BLE remains independent.
+needed to subscribe again after resolving the issue. Classic BLE remains
+independent. V2 reconnect requires the selected account's loaded device cache.
 
 In Core 2026.12.3 `tuya/coordinator.py` sends changed property names and
 optional DP timestamps on `TUYA_HA_SIGNAL_UPDATE_ENTITY` suffixed by device ID.

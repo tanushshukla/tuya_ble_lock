@@ -154,7 +154,7 @@ def test_v2_advertisement_stops_before_gatt(tmp_path, startup):
                     assert coordinator._session.failure_stage is None
                     callback(info, None)
                 await hass.async_block_till_done(wait_background_tasks=True)
-                assert coordinator.state['failure_stage'] == 'security v2 required'
+                assert coordinator.state['failure_stage'] == 'security v2 credentials'
                 assert coordinator.state['last_contact'] is None
                 with patch.object(coordinator, 'async_one_shot_status') as refresh:
                     callback(info, None)
@@ -196,7 +196,7 @@ def test_registration_replay_and_late_discovery(tmp_path, enabled):
                 await hass.async_block_till_done(wait_background_tasks=True)
                 coordinator = entry.runtime_data.coordinators[MAC]
                 if enabled:
-                    assert coordinator.state['failure_stage'] == 'security v2 required'
+                    assert coordinator.state['failure_stage'] == 'security v2 credentials'
                     attempt.assert_not_called()
                 else:
                     assert coordinator._session._ble_device is info.device
@@ -248,7 +248,7 @@ def test_late_v2_closes_existing_link_once(tmp_path):
                 callback(info, None)
                 callback(info, None)
                 assert not session.is_connected
-                assert coordinator.state['failure_stage'] == 'security v2 required'
+                assert coordinator.state['failure_stage'] == 'security v2 credentials'
                 await hass.async_block_till_done(wait_background_tasks=True)
                 refresh.assert_not_called()
             client.disconnect.assert_awaited_once()
@@ -268,6 +268,26 @@ def test_beta_upgrade_preserves_entities(tmp_path):
             for entity_id in after_ids.values():
                 assert hass.states.get(entity_id) is not None
             assert writes == []
+    asyncio.run(run())
+
+
+def test_selected_v2_replay_preserves_route_and_attempts_once(tmp_path):
+    async def run():
+        device = SimpleNamespace(address=MAC)
+        info = SimpleNamespace(device=SimpleNamespace(address=MAC), connectable=True, address=MAC,
+                               service_data={SERVICE_UUID: b'\x49\x0c\0\x08'})
+        record = dict(BETA, tuya_entry_id='chosen', device_id='offline', category='jtmspro', address=MAC)
+        with (patch.object(hub.bluetooth, 'async_last_service_info', return_value=info),
+              patch.object(TuyaBLELockSession, 'async_connect_single_attempt', return_value=False) as attempt):
+            async with installation(tmp_path, record, device=device, replay=[info]) as (hass, entry, callbacks, _):
+                await hass.async_block_till_done(wait_background_tasks=True)
+                session = entry.runtime_data.coordinators[MAC]._session
+                assert session.requires_v2 and session._ble_device is device
+                callback, = callbacks
+                callback(info, None)
+                await hass.async_block_till_done(wait_background_tasks=True)
+                assert session._ble_device is info.device
+                attempt.assert_awaited_once()
     asyncio.run(run())
 
 
@@ -291,6 +311,21 @@ def test_enabled_upgrade_reload(tmp_path):
             rows = er.async_entries_for_config_entry(registry, s.entry.entry_id)
             assert len(rows) == len(ids) and ids == {r.unique_id: r.id for r in rows}
             assert not s.api.calls
+    asyncio.run(run())
+
+
+def test_legacy_record_with_v2_advertisement_stops_before_gatt(tmp_path):
+    async def run():
+        async with installation(tmp_path) as (hass, entry, callbacks, writes):
+            coordinator = entry.runtime_data.coordinators[MAC]
+            with patch('custom_components.tuya_ble_lock.ble_session.establish_connection') as connect:
+                next(iter(callbacks))(SimpleNamespace(
+                    device=SimpleNamespace(address=MAC), connectable=True,
+                    service_data={hub.SERVICE_UUID: b'\x49\x0c\x00\x08' + b'x'*8}), None)
+                await hass.async_block_till_done(wait_background_tasks=True)
+                assert coordinator.state['failure_stage'] == 'security v2 credentials'
+                connect.assert_not_called()
+                assert not writes
     asyncio.run(run())
 
 

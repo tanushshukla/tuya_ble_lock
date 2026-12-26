@@ -49,30 +49,32 @@ def _register_ble_updates(hass, entry, mac, session, coordinator, monitor, devic
     address = mac.upper()
     replaying = True
 
-    def allow_classic(info):
-        if (session.requires_v2 or not info.connectable or coordinator._stopping
+    def observe(info):
+        if (session.missing_v2_account or not info.connectable or coordinator._stopping
                 or info.device.address.upper() != address
                 or getattr(info, 'address', address).upper() != address):
-            return False
-        if session.observe_fd50(info.service_data.get(SERVICE_UUID, b'')):
+            return False, False
+        retire = session.observe_fd50(info.service_data.get(SERVICE_UUID, b''))
+        if retire and session.missing_v2_account:
             entry.async_create_background_task(
                 hass, session.async_disconnect(), 'tuya_ble_lock_retire_classic',
             )
-        if session.requires_v2:
+        if retire or session.missing_v2_account:
             coordinator._publish_transport()
-            return False
-        return True
+        return not session.missing_v2_account, retire
 
     if monitor and device:
         info = bluetooth.async_last_service_info(hass, mac, connectable=True)
         if info:
-            allow_classic(info)
+            observe(info)
 
     @callback
     def update_ble(info: bluetooth.BluetoothServiceInfoBleak, change: bluetooth.BluetoothChange) -> None:
         nonlocal device
+        refresh = False
         if monitor:
-            if not allow_classic(info):
+            allowed, refresh = observe(info)
+            if not allowed:
                 return
             if replaying:
                 # Process all security flags before scheduling any startup work.
@@ -81,7 +83,7 @@ def _register_ble_updates(hass, entry, mac, session, coordinator, monitor, devic
                     device = info.device
                     session.set_ble_device(device)
                 return
-        if session.set_ble_device(info.device):
+        if session.set_ble_device(info.device) or refresh:
             entry.async_create_background_task(
                 hass, coordinator.async_one_shot_status(), 'tuya_ble_lock_late_status',
             )
@@ -90,7 +92,7 @@ def _register_ble_updates(hass, entry, mac, session, coordinator, monitor, devic
         hass, update_ble, BluetoothCallbackMatcher({ADDRESS: mac}), bluetooth.BluetoothScanningMode.ACTIVE,
     ))
     replaying = False
-    if device and not (monitor and session.requires_v2):
+    if device and not (monitor and session.missing_v2_account):
         entry.async_create_background_task(
             hass, coordinator.async_one_shot_status(), f'tuya_ble_lock_status_{mac}',
         )

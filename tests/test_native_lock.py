@@ -33,6 +33,7 @@ async def installation(tmp_path, *, grants=('lock', 'unlock'), product='0w6ulw3t
         discovery_keys=MappingProxyType({}), subentries_data=None)
     ble, cloud = Route('ble'), Route('tuya')
     ble.requires_v2 = False
+    ble.missing_v2_account = False
     ble.grants = set(grants)
     cloud.grants.clear()
     cloud.subscribe = Mock(return_value=lambda: None)

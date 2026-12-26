@@ -2,17 +2,8 @@
 
 from collections.abc import Mapping
 
+from .capabilities import key_status, security_keys
 from .cloud_identity import resolve_device_id, valid_device_id
-
-
-def _key_status(*values):
-    keys = [value for value in values if value is not None]
-    if not keys:
-        return 'Missing'
-    if any(not isinstance(k, str) or len(k) != 16 or not k.isascii()
-           or not k.isprintable() or not k.strip() or k != keys[0] for k in keys):
-        return 'Invalid'
-    return 'Available'
 
 
 def readiness(entries, devices, mac, binding, session):
@@ -27,10 +18,12 @@ def readiness(entries, devices, mac, binding, session):
     source = binding if legacy else record
     entry_id = source.get('entry_id' if legacy else 'tuya_entry_id')
     device_id = source.get('device_id')
-    if session.requires_v2:
-        result['bluetooth'] = 'Blocked: Security V2 is required and unsupported in this build'
+    if session.requires_v2 and (legacy or not isinstance(entry_id, str) or not entry_id.strip()):
+        result['bluetooth'] = 'Blocked: Security V2 requires a Bluetooth account selection'
     elif session.authenticated:
-        result['bluetooth'] = 'Authenticated session'
+        result['bluetooth'] = 'Security V2: authenticated session' if session.requires_v2 else 'Authenticated session'
+    elif session.requires_v2:
+        result['bluetooth'] = 'Blocked: Security V2 credentials unavailable'
     elif legacy:
         result['bluetooth'] = 'Unverified: legacy registration has no Bluetooth account selection'
     else:
@@ -60,7 +53,7 @@ def readiness(entries, devices, mac, binding, session):
     if (getattr(device, 'id', None) != device_id or getattr(device, 'uuid', None) != record.get('uuid')
             or getattr(device, 'product_id', None) != '0w6ulw3t' or getattr(device, 'category', None) != 'jtmspro'):
         return result
-    local = _key_status(getattr(device, 'local_key', None))
+    local = key_status(getattr(device, 'local_key', None))
     if local != 'Available':
         result['local'] = local
         return result
@@ -71,6 +64,9 @@ def readiness(entries, devices, mac, binding, session):
         return result
     result['identity'] = 'Verified'
     result['local'] = local
-    result['security'] = _key_status(*(getattr(device, name, None) for name in
-                                      ('sec_key', 'secKey', 'security_key', 'securityKey')))
+    result['security'] = key_status(*security_keys(device))
+    if (session.requires_v2 and not legacy and not session.authenticated
+            and result['security'] == 'Available' and record.get('address') == mac.upper()
+            and record.get('category') == 'jtmspro'):
+        result['bluetooth'] = 'Security V2: authentication unverified'
     return result

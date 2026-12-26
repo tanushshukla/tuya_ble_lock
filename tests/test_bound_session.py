@@ -82,7 +82,7 @@ class Transport:
         cmd = request['cmd']
         self.requests.append((cmd, request['sec_flag'], request['data']))
         if cmd == CMD_DEVICE_INFO:
-            data, flag, offset = self.info, SEC_LOGIN_KEY, 0
+            data, flag, offset = self.info, request['sec_flag'], 0
         elif cmd == CMD_PAIR:
             data, flag, offset = self.status, self.flag, self.offset
         else:
@@ -116,7 +116,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
             assert not await session.async_connect_single_attempt()
             connect.assert_not_called()
         assert not self.transport.is_connected
-        assert session.failure_stage == 'security v2 required'
+        assert session.failure_stage == 'security v2 credentials'
         self.assert_cleared(session)
 
     async def wait_started(self, started, task):
@@ -274,6 +274,128 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         assert session.failure_stage == 'connect'
         self.assert_cleared(session)
 
+    def v2_session(self):
+        session = make_session()
+        target = VIRTUAL.decode()
+        session._record.update(device_id=target, tuya_entry_id='chosen', category='jtmspro')
+        self.device = SimpleNamespace(id=target, uuid=UUID, product_id='0w6ulw3t', category='jtmspro',
+                                      local_key='k'*16, sec_key='s'*16)
+        manager = SimpleNamespace(device_map={target: self.device})
+        entry = SimpleNamespace(entry_id='chosen', state='loaded', runtime_data=SimpleNamespace(manager=manager))
+        session._hass = SimpleNamespace(config_entries=SimpleNamespace(async_entries=lambda domain: [entry]))
+        session.observe_fd50(b'\x49\x0c\x00\x08' + b'x'*8)
+        self.transport.keys = {14: hashlib.md5(b'k'*16 + b's'*16).digest(),
+                               15: hashlib.md5(b'k'*16 + b's'*16 + b'random').digest()}
+        self.transport.flag = 15
+        self.transport.status = b'\x02'
+        return session
+
+    async def test_v2_missing_or_conflicting_keys_never_downgrade(self):
+        for field, value in [('sec_key', None), ('sec_key','short'), ('uuid','x'*16),
+                             ('sec_key', ' '*16), ('local_key', 'k'*15+'\n'),
+                             ('local_key','z'*16), ('secKey','x'*16)]:
+            session = self.v2_session()
+            setattr(self.device,field,value)
+            session.observe_fd50(b'\x49\x00\x00\x08'+b'x'*8)
+            with patch.object(ble, 'establish_connection') as connect:
+                assert not await session.async_connect()
+                assert session.failure_stage == 'security v2 credentials'
+                connect.assert_not_called()
+
+    async def test_late_v2_retires_classic_session_and_schedules_one_refresh(self):
+        session = make_session()
+        assert await session.async_connect()
+        header = b'\x49\x0c\x00\x08' + b'x'*8
+        assert session.observe_fd50(header)
+        self.assert_cleared(session)
+        assert not session.observe_fd50(header)
+        assert not await session.async_connect_single_attempt()
+        assert session.failure_stage == 'security v2 credentials'
+        assert not self.transport.is_connected
+
+    async def test_v2_duplicate_account_never_connects(self):
+        session = self.v2_session()
+        entries = session._hass.config_entries
+        duplicate = entries.async_entries('tuya') * 2
+        entries.async_entries = lambda domain: duplicate
+        with patch.object(ble, 'establish_connection') as connect:
+            assert not await session.async_connect()
+            assert session.failure_stage == 'security v2 credentials'
+            connect.assert_not_called()
+
+    async def test_v2_account_lost_during_subscription(self):
+        session = self.v2_session()
+        async def unload(uuid, callback):
+            session._hass.config_entries.async_entries = lambda domain: []
+            self.transport.started = asyncio.get_running_loop().time()
+            self.transport.notify = callback
+        with patch.object(self.transport, 'start_notify', unload):
+            assert not await session.async_connect()
+        assert self.transport.requests == [] and not self.transport.pending
+        self.assert_cleared(session)
+        assert not self.transport.is_connected
+
+    async def test_v2_key_change_stops_remaining_fragments(self):
+        session = self.v2_session()
+
+        async def rotate(*args, **kwargs):
+            self.device.sec_key = 't' * 16
+
+        with patch.object(self.transport, 'write_gatt_char', side_effect=rotate) as write:
+            assert not await session.async_connect()
+            write.assert_awaited_once()
+        self.assert_cleared(session)
+
+    async def test_v2_cancel_during_pair(self):
+        session = self.v2_session()
+        write = self.transport.write_gatt_char
+        started = asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            if self.transport.requests:
+                started.set()
+                await asyncio.Event().wait()
+            await write(*args, **kwargs)
+
+        with patch.object(self.transport, 'write_gatt_char', pause):
+            task = asyncio.create_task(session.async_connect())
+            await self.wait_started(started, task)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        assert session.failure_stage == 'reauthentication'
+        assert not self.transport.is_connected
+        self.assert_cleared(session)
+
+    async def test_v2_reconnect_and_report(self):
+        session = self.v2_session()
+        assert await session.async_connect() and session.authenticated
+        assert self.transport.requests == [(CMD_DEVICE_INFO,14,b'\0\x14'),
+                                           (CMD_PAIR,15,UUID.encode()+LOGIN+VIRTUAL)]
+        seen = []
+        session.set_dp_report_callback(seen.extend)
+        data = bytes(5) + b'\x80\x00\x08\x02\x00\x01\x32'
+        frame = wire.TuyaBleFrame(10,0,CMD_DP_REPORT_V4,data)
+        for flag, key in [(5,hashlib.md5(LOGIN+b'random').digest()), (15,self.transport.keys[15])]:
+            for part in wire.fragment(wire.encrypt_frame(key,flag,frame.to_bytes())):
+                self.transport.notify(None,part)
+            session._dispatch_dp_reports(await session._collect(0))
+        assert len(seen) == 1
+        await session.async_disconnect()
+        assert not {14,15}.intersection(session._keys)
+        self.assert_cleared(session)
+
+    async def test_v2_requires_correlated_bound_reply(self):
+        for field,value in [('status',b'\0'), ('status',b'\x02\0'), ('offset',-1), ('flag',14)]:
+            session = self.v2_session()
+            setattr(self.transport,field,value)
+            assert not await session.async_connect()
+            assert session.failure_stage == 'reauthentication'
+            self.assert_cleared(session)
+            assert not {14,15}.intersection(session._keys)
+            self.transport = Transport()
+            self.enterContext(patch.object(ble, 'establish_connection', self.transport.connect))
+
     async def test_bound_reconnect(self):
         session = make_session()
         assert await session.async_connect()
@@ -367,6 +489,7 @@ class BoundSessionTests(unittest.IsolatedAsyncioTestCase):
         assert not session.authenticated and not session.is_connected
         assert not session._notif_buf and session._session_key is None
         assert SEC_SESSION_KEY not in session._keys
+        assert not {14, 15}.intersection(session._keys)
 
     async def test_disconnect_clears_session(self):
         session = make_session()

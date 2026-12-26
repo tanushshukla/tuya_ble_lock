@@ -20,7 +20,7 @@ from homeassistant.core import HomeAssistant
 
 from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
-from .capabilities import Capabilities
+from .capabilities import Capabilities, v2_material
 from .device_profiles import valid_address
 from .const import (
     SERVICE_UUID,
@@ -40,6 +40,8 @@ from .const import (
     SEC_AUTH_SESSION,
     SEC_LOGIN_KEY,
     SEC_SESSION_KEY,
+    SEC_V2_LOGIN,
+    SEC_V2_SESSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,6 +96,8 @@ class TuyaBLELockSession:
         self._profile = profile or {}
         self._generation = 0
         self._requires_v2 = False
+        self._login_flag = SEC_LOGIN_KEY
+        self._session_flag = SEC_SESSION_KEY
         self._pending_monitor_io: asyncio.Task | None = None
         self.failure_stage: str | None = None
         self._capabilities = Capabilities()
@@ -127,6 +131,17 @@ class TuyaBLELockSession:
     def requires_v2(self) -> bool:
         return self._requires_v2
 
+    @property
+    def missing_v2_account(self) -> bool:
+        entry_id = self._record.get('tuya_entry_id')
+        return self._requires_v2 and not (isinstance(entry_id, str) and entry_id.strip())
+
+    def _v2_material(self) -> bytes | None:
+        if self.missing_v2_account:
+            return None
+        entries = self._hass.config_entries.async_entries('tuya')
+        return v2_material(entries, self._record, self._address, self._profile)
+
     def observe_fd50(self, data: bytes) -> bool:
         """Latch bound v4 with V2 enabled; return whether an idle link needs closing."""
         if (not self._monitor_only or self._requires_v2 or len(data) < 4
@@ -134,6 +149,8 @@ class TuyaBLELockSession:
             return False
         self._requires_v2 = True
         self.failure_stage = 'security v2 required'
+        if self.missing_v2_account and not self._connect_lock.locked():
+            self.failure_stage = 'security v2 credentials'
         self._invalidate_monitor()
         if self._pending_monitor_io is not None:
             self._pending_monitor_io.cancel()
@@ -222,10 +239,10 @@ class TuyaBLELockSession:
             combined = self._auth_key.hex().encode("ascii") + srand
             self._keys[SEC_AUTH_SESSION] = hashlib.md5(combined).digest()
 
-    async def _send_encrypted(self, cmd: int, data: bytes, sec_flag: int, ack_sn: int = 0):
+    async def _send_encrypted(self, cmd: int, data: bytes, sec_flag: int, ack_sn: int = 0, *, material=None):
         """Build encrypted fragments and write via GATT."""
         if self._monitor_only and (cmd, sec_flag) not in (
-            (CMD_DEVICE_INFO, SEC_LOGIN_KEY), (CMD_PAIR, SEC_SESSION_KEY)
+            (CMD_DEVICE_INFO, self._login_flag), (CMD_PAIR, self._session_flag)
         ):
             raise PermissionError('Monitoring only')
         key = self._keys.get(sec_flag)
@@ -251,9 +268,12 @@ class TuyaBLELockSession:
             writes = ble_protocol.fragment(encrypted, mtu=20, protocol_version=self._protocol_version)
         generation = self._generation
         for w in writes:
-            if self._monitor_only and (self._requires_v2 or generation != self._generation
+            if self._monitor_only and (generation != self._generation
                                        or not self._client.is_connected):
                 raise ConnectionError
+            if self._monitor_only and self._requires_v2:
+                if sec_flag not in (SEC_V2_LOGIN, SEC_V2_SESSION) or not material or self._v2_material() != material:
+                    raise PermissionError
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
             if self._monitor_only and asyncio.current_task().cancelling():
                 # A backend may consume cancellation while completing a fragment.
@@ -353,7 +373,7 @@ class TuyaBLELockSession:
             return
         all_dps = []
         for f in frames:
-            if self._monitor_only and (not self.authenticated or f.get('sec_flag') != SEC_SESSION_KEY):
+            if self._monitor_only and (not self.authenticated or f.get('sec_flag') != self._session_flag):
                 continue
             dps = self._extract_dps_from_frame(f)
             all_dps.extend(dps)
@@ -379,6 +399,7 @@ class TuyaBLELockSession:
     def authenticated(self) -> bool:
         """True only for a live, acknowledged monitor connection."""
         return bool(self._monitor_only and self.is_connected and self._client
+                    and (not self._requires_v2 or self._session_flag == SEC_V2_SESSION)
                     and self._client.is_connected and self._session_key
                     and self._capabilities.allows('ble', 'read'))
 
@@ -402,7 +423,7 @@ class TuyaBLELockSession:
             if not 0 < size <= 65536 or pos >= len(part) or part[pos] >> 4 != self._protocol_version:
                 return
             pos += 1
-            if part[pos:pos + 1] != bytes([SEC_SESSION_KEY]):
+            if part[pos:pos + 1] != bytes([self._session_flag]):
                 return
             self._report_remaining = size
             self._report_timer = asyncio.get_running_loop().call_later(_REPORT_TIMEOUT, self._discard_report)
@@ -421,6 +442,8 @@ class TuyaBLELockSession:
         self._session_key = None
         self._keys.pop(SEC_SESSION_KEY, None)
         self._keys.pop(SEC_AUTH_SESSION, None)
+        self._keys.pop(SEC_V2_LOGIN, None)
+        self._keys.pop(SEC_V2_SESSION, None)
         self._discard_report()
         self._notif_buf.clear()
         self._capabilities = Capabilities()
@@ -457,10 +480,22 @@ class TuyaBLELockSession:
         self.failure_stage = None
         previous = self._detach_client()
         generation = self._generation
+        use_v2 = self._requires_v2
         try:
             await self._close_client(previous)
             if generation != self._generation:
                 raise ConnectionError
+
+            material = None
+            if use_v2:
+                stage = 'security v2 credentials'
+                self._login_flag, self._session_flag = SEC_V2_LOGIN, SEC_V2_SESSION
+                material = self._v2_material()
+                if not material:
+                    self.failure_stage = stage
+                    return False
+                self._keys[SEC_V2_LOGIN] = hashlib.md5(material).digest()
+                stage = 'connect'
 
             def disconnected(source):
                 if generation == self._generation and source is self._client:
@@ -500,18 +535,30 @@ class TuyaBLELockSession:
             await self._monitor_io(client.start_notify(NOTIFY_UUID, notified), _REPLY_TIMEOUT)
             if not active():
                 raise ConnectionError
+            if material and self._v2_material() != material:
+                stage = 'security v2 credentials'
+                raise PermissionError
             stage = 'device info'
             info = await self._monitor_io(
-                self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), SEC_LOGIN_KEY)
+                self._monitor_exchange(CMD_DEVICE_INFO, struct.pack('>H', 20), self._login_flag, material)
             )
             if not active() or len(info) < 12 or info[5] != 1:
                 raise ValueError
             stage = 'reauthentication'
-            self._derive_session(info[6:12])
+            if material:
+                if self._v2_material() != material:
+                    raise PermissionError
+                self._session_key = hashlib.md5(material + info[6:12]).digest()
+                self._keys[SEC_V2_SESSION] = self._session_key
+                self._keys.pop(SEC_V2_LOGIN, None)
+            else:
+                self._derive_session(info[6:12])
             payload = self._device_uuid.encode() + self._login_key + self._virtual_id
-            await self._monitor_io(self._monitor_exchange(CMD_PAIR, payload, SEC_SESSION_KEY))
+            await self._monitor_io(self._monitor_exchange(CMD_PAIR, payload, self._session_flag, material))
             if not active():
                 raise ConnectionError
+            if material and self._v2_material() != material:
+                raise PermissionError
             self._capabilities = Capabilities.for_target(
                 self._record, self._address, (), self._profile,
                 ble_authenticated=True, ble_available=True,
@@ -525,11 +572,11 @@ class TuyaBLELockSession:
             self.is_connected = True
             return True
         except asyncio.CancelledError:
-            if not self._requires_v2:
+            if use_v2 == self._requires_v2:
                 self.failure_stage = stage
             raise
         except Exception as exc:
-            if self._requires_v2:
+            if use_v2 != self._requires_v2:
                 return False
             self.failure_stage = stage
             _LOGGER.warning('BLE check: stopped at %s (%s)', stage, type(exc).__name__)
@@ -538,12 +585,12 @@ class TuyaBLELockSession:
             if not self.is_connected:
                 await self.async_disconnect()
 
-    async def _monitor_exchange(self, command, data, flag) -> bytes:
+    async def _monitor_exchange(self, command, data, flag, material=None) -> bytes:
         """Consume one complete reply, leaving subsequent reports for collection."""
         generation = self._generation
         self._notif_buf.clear()
         async with asyncio.timeout(_REPLY_TIMEOUT):
-            sn = await self._send_encrypted(command, data, flag)
+            sn = await self._send_encrypted(command, data, flag, material=material)
             payload = bytearray()
             index = 0
             while True:
@@ -571,7 +618,10 @@ class TuyaBLELockSession:
                 raise ValueError
             raw = ble_protocol.decrypt_frame(self._keys[flag], bytes(payload))
             frame = ble_protocol.TuyaBleFrame.from_bytes(raw)
-            if command == CMD_PAIR:
+            if command == CMD_PAIR and flag == SEC_V2_SESSION:
+                if frame.code != CMD_PAIR or frame.ack_sn != sn or frame.data != b'\x02':
+                    raise PermissionError
+            elif command == CMD_PAIR:
                 reply = dict(cmd=frame.code, ack_sn=frame.ack_sn, sec_flag=flag, data=frame.data)
                 if not confirmed_reconnect([reply], sn):
                     raise PermissionError
@@ -599,7 +649,8 @@ class TuyaBLELockSession:
 
     async def _async_connect_inner(self, max_attempts: int = 3) -> bool:
         if self._monitor_only:
-            if self._requires_v2:
+            if self.missing_v2_account:
+                self.failure_stage = 'security v2 credentials'
                 await self.async_disconnect()
                 return False
             if self._ble_device is None or self._ble_device.address.upper() != self._address:

@@ -50,6 +50,15 @@ def test_legacy_cloud_only_is_read_only(tmp_path):
             assert result['local'] == 'Available'
             assert result['security'] == 'Missing'
             assert 'legacy' in result['bluetooth'].lower()
+            session = runtime.coordinators[MAC]._session
+            session.observe_fd50(bytes.fromhex('490c0008'))
+            s.accounts[1].runtime_data.manager.device_map['offline'].sec_key = 'z'*16
+            result = await snapshot(s)
+            assert result['security'] == 'Available'
+            assert result['bluetooth'] == 'Blocked: Security V2 requires a Bluetooth account selection'
+            with patch('custom_components.tuya_ble_lock.ble_session.establish_connection') as connect:
+                assert not await session.async_connect_single_attempt()
+                connect.assert_not_called()
             assert runtime.device_store.devices == records
             assert dict(s.entry.data) == entry_data and s.api.calls == before
             assert not s.reload.called
@@ -75,7 +84,9 @@ def test_selected_account_isolation_and_v2(tmp_path, caplog):
                 device.secKey = key
                 status = await snapshot(s)
                 assert status['security'] == expected
-                assert 'V2' in status['bluetooth'] and 'unsupported' in status['bluetooth']
+                assert status['bluetooth'] == (
+                    'Security V2: authentication unverified' if expected == 'Available'
+                    else 'Blocked: Security V2 credentials unavailable')
                 for private in ('private-label', 'sample-key', 'offline', 'z'*16, 'synthetic-uuid'):
                     assert private not in str(status) and private not in caplog.text
             device.security_key = 'y'*16
