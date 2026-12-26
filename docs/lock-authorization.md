@@ -6,15 +6,26 @@ continue under the existing session checks.
 
 ## Evidence and platform limits
 
-| Product | Prior product evidence | Unresolved |
-| --- | --- | --- |
-| [B208APRO](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json) | Official schema includes DP46 and DP71. The monitor maps DP8 and DP47. | Field presence establishes neither direction-specific control nor credential access. |
-| [H01](../custom_components/tuya_ble_lock/device_profiles/wzgi63aj.json) | Only DP8, DP47 and DP40 verified; the monitor maps DP8 and DP47. | No verified management contract. DP40 remains unmapped. |
+Separate checks of Tuya's `GET /v1.0/devices/{device_id}/specifications` and
+`GET /v2.0/cloud/thing/{device_id}/model` for each registered model confirmed
+the following fields independently for [B208APRO (`0w6ulw3t`)](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json)
+and [H01 (`wzgi63aj`)](../custom_components/tuya_ble_lock/device_profiles/wzgi63aj.json).
 
-Product evidence comes from prior checks; no private account schemas are
-published here. Vendor investigation is pending. No grant for Linux BLE has
-been confirmed. No independently authorized Tuya API for these operations
-has been established for either product.
+| DP | Field | Type | Schema access |
+| --- | --- | --- | --- |
+| 46 | `manual_lock` | Boolean | read/write |
+| 71 | `ble_unlock_check` | Raw | read/write |
+| 19 | `unlock_ble` | Integer | read-only |
+| 47 | `lock_motor_state` | Boolean | read-only |
+| 1 | `unlock_method_create` | Raw | read/write |
+| 2 | `unlock_method_delete` | Raw | read/write |
+| 3 | `unlock_method_modify` | Raw | read/write |
+
+Schema access describes the fields. Neither product has a confirmed Linux
+BLE grant or independent Tuya API authorization for these operations. The
+fields do not establish an Unlock exchange, motor polarity, physical state,
+or credential payloads and inventory semantics. Both monitors still map DP8
+and DP47. H01 DP40 remains unmapped.
 
 - Tuya's [Data Point Reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
   describes generic device protocol concepts including hardware IDs, validity
@@ -24,18 +35,19 @@ has been established for either product.
   connection and result callbacks. Android app access does not confer a Home
   Assistant authorization on Linux or an independent cloud permission.
 
-## B208APRO manual Lock (offline Bluetooth contract only)
+## B208APRO and H01 manual Lock (offline Bluetooth contract only)
 
 Tuya's [Manual locking DP definition](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
 specifies DP46 Boolean, fixed `1` for Lock. The DP46 Boolean response means
 `0` failure or `1` success. Sending `0` is not a documented Unlock command.
 The [Android SDK](https://developer.tuya.com/en/docs/app-development/bluetoothlock?id=Ka6o1i4rkvfhc)
-lists `bleManualLock` separately from `bleUnlock(lockUserId)`. B208APRO's
-schema includes DP46. App support grants Home Assistant no access. Neither
-H01 support nor a B208APRO Unlock contract follows from this evidence.
+lists `bleManualLock` separately from `bleUnlock(lockUserId)`. App support
+grants Home Assistant no access.
 
 The [offline adapter](../custom_components/tuya_ble_lock/manual_lock.py) models
-one exchange with decoded booleans. A future transport must independently
+one exchange with decoded booleans. The dispatcher checks the binding against
+the profile. The adapter requires an explicitly eligible profile product and
+a matching session product before and after the exchange. A future transport must independently
 correlate a fresh response to that exact request and preserve all candidates,
 including duplicates. Request identity is local to the test exchange. No wire
 correlation mechanism has been verified. A DP presence check, cached value,

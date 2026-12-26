@@ -1,10 +1,13 @@
-"""Offline B208APRO manual Lock contract. No transport or vendor grant supplied."""
+"""Offline B208APRO and H01 manual Lock contract. No transport or grant supplied."""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
 from .dispatch import _generation
+
+# Independently confirmed DP46 schemas; monitor eligibility alone is insufficient.
+_MANUAL_LOCK_PRODUCTS = ('0w6ulw3t', 'wzgi63aj')
 
 
 @dataclass(frozen=True, eq=False)
@@ -37,13 +40,16 @@ class ManualLock:
         self._exchange = exchange
 
     def _current(self) -> int | None:
-        if self._session.is_connected is True and self._session.authenticated is True:
+        product = getattr(self._session, 'product_id', None)
+        if (type(product) is str and product == self._product
+                and self._session.is_connected is True and self._session.authenticated is True):
             return _generation(self._session)
         return None
 
     async def async_control(self, action: str) -> bool | None:
         """Called under Dispatcher guards; only a definitive reply yields a bool."""
-        if self._product != '0w6ulw3t' or action != 'lock':
+        if (type(self._product) is not str or self._product not in _MANUAL_LOCK_PRODUCTS
+                or type(action) is not str or action != 'lock'):
             return False
         generation = self._current()
         if generation is None:

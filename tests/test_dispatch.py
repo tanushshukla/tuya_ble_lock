@@ -137,15 +137,16 @@ class Route:
         return self.result
 
 
-def monitor(mac=MAC):
+def monitor(mac=MAC, product='0w6ulw3t'):
     loop = asyncio.get_running_loop()
     hass = NS(loop=loop, bus=Mock(), async_create_task=loop.create_task)
     ble, cloud = Route('ble'), Route('tuya')
+    ble.product_id = product
     entry = NS(async_on_unload=Mock(), pref_disable_polling=True,
                async_create_background_task=lambda hass, coro, name: loop.create_task(coro),
                runtime_data=NS(sharing={mac: cloud}))
-    c = TuyaBLELockCoordinator(hass, entry, mac, 'fixture', {'product_id': '0w6ulw3t'},
-                               None, ble, _load_profile_sync('0w6ulw3t'))
+    c = TuyaBLELockCoordinator(hass, entry, mac, 'fixture', {'product_id': product},
+                               None, ble, _load_profile_sync(product))
     return c, ble, cloud
 
 
@@ -305,22 +306,31 @@ def test_refresh_never_commands():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('product, other', [('0w6ulw3t', 'wzgi63aj'), ('wzgi63aj', '0w6ulw3t')])
 @pytest.mark.parametrize('case, expected', [
     ('success', 'accepted'), ('failure', 'rejected'),
     ('denied', 'rejected'), ('unconfirmed', 'rejected'),
     ('offline', 'uncertain'),  # Dispatcher loses continuity even though exchange was skipped.
-    ('unlock', 'rejected'), ('h01', 'rejected'),
+    ('unlock', 'rejected'), ('wrong_adapter', 'rejected'), ('foreign', 'rejected'),
+    ('wrong_binding', 'rejected'), ('missing_product', 'rejected'),
     *[(case, 'uncertain') for case in (
         'missing', 'presence', 'report', 'history', 'unmatched', 'duplicate',
         'conflict', 'wrong_dp', 'wrong_type', 'numeric', 'empty', 'reconnect',
         'disconnected', 'timeout', 'revoked', 'stale_generation',
+        'product_changed', 'bool_generation', 'float_dp', 'numeric_zero', 'list',
     )],
 ])
-def test_manual_lock_contract(case, expected):
+def test_manual_lock_contract(monkeypatch, product, other, case, expected):
     from custom_components.tuya_ble_lock.manual_lock import ManualLock, Response
 
     async def run():
-        c, ble, cloud = monitor()
+        c, ble, cloud = monitor(product=product)
+        for action in ('lock', 'unlock'):
+            monkeypatch.setitem(authorization._VERIFIERS, (product, action, 'ble'),
+                                lambda b, a=action: a in b['grant']['ble'])
+        if case == 'wrong_binding':
+            binding = c.dispatcher.binding()
+            monkeypatch.setattr(dispatch, '_binding', lambda c: dict(binding, product_id=other))
         before = c.state.copy()
         requests = []
 
@@ -332,6 +342,8 @@ def test_manual_lock_contract(case, expected):
                 ble.connection_generation += 1
             if case == 'disconnected':
                 ble.is_connected = False
+            if case == 'product_changed':
+                ble.product_id = other
             reply = Response(request, 0, 46, 'bool', case != 'failure', 'response')
             return {
                 'missing': (), 'presence': True, 'report': ({46: True},),
@@ -344,6 +356,10 @@ def test_manual_lock_contract(case, expected):
                 'numeric': (replace(reply, value=1),),
                 'empty': (replace(reply, value=None),),
                 'stale_generation': (replace(reply, generation=1),),
+                'bool_generation': (replace(reply, generation=False),),
+                'float_dp': (replace(reply, dp=46.0),),
+                'numeric_zero': (replace(reply, value=0),),
+                'list': [reply],
             }.get(case, (reply,))
 
         if case == 'denied':
@@ -351,8 +367,12 @@ def test_manual_lock_contract(case, expected):
             cloud.grants.clear()
         if case == 'offline':
             ble.is_connected = False
-        product = 'wzgi63aj' if case == 'h01' else '0w6ulw3t'
-        ble.async_control = ManualLock(product, ble, exchange).async_control
+        adapter_product = other if case == 'wrong_adapter' else product
+        if case == 'foreign':
+            adapter_product = ble.product_id = 'unknown'
+        if case == 'missing_product':
+            del ble.product_id
+        ble.async_control = ManualLock(adapter_product, ble, exchange).async_control
         action = 'unlock' if case == 'unlock' else 'lock'
 
         def authorize(binding):
@@ -361,7 +381,7 @@ def test_manual_lock_contract(case, expected):
         assert await c.dispatcher.async_request(action, authorize=authorize) == expected
         assert c.state == {**before, 'command_outcome': expected}
         assert cloud.calls == 0
-        if case in ('denied', 'unconfirmed', 'offline', 'unlock', 'h01'):
+        if (expected == 'rejected' and case != 'failure') or case == 'offline':
             assert not requests
         else:
             request, = requests
