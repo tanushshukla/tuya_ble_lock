@@ -24,6 +24,29 @@ has been established for either product.
   connection and result callbacks. Android app access does not confer a Home
   Assistant authorization on Linux or an independent cloud permission.
 
+## B208APRO manual Lock (offline Bluetooth contract only)
+
+Tuya's [Manual locking DP definition](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
+specifies DP46 Boolean, fixed `1` for Lock. The DP46 Boolean response means
+`0` failure or `1` success. Sending `0` is not a documented Unlock command.
+The [Android SDK](https://developer.tuya.com/en/docs/app-development/bluetoothlock?id=Ka6o1i4rkvfhc)
+lists `bleManualLock` separately from `bleUnlock(lockUserId)`. B208APRO's
+schema includes DP46. App support grants Home Assistant no access. Neither
+H01 support nor a B208APRO Unlock contract follows from this evidence.
+
+The [offline adapter](../custom_components/tuya_ble_lock/manual_lock.py) models
+one exchange with decoded booleans. A future transport must independently
+correlate a fresh response to that exact request and preserve all candidates,
+including duplicates. Request identity is local to the test exchange. No wire
+correlation mechanism has been verified. A DP presence check, cached value,
+unsolicited report, ambiguous or malformed reply, or loss of session continuity
+leaves the outcome uncertain. There is no retry. A successful response means
+accepted; physical lock state remains unconfirmed.
+
+Production has no binding, verifier or transport for this contract. Product
+firmware behavior, authorized Linux access, response attribution and independent
+state verification remain outstanding. Human confirmation is still required.
+
 ## Manual Tuya availability check
 
 An administrator can select **Check Tuya availability** on Locks or Credentials

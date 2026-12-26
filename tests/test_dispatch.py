@@ -1,6 +1,7 @@
 """Offline single-dispatch tests with synthetic directional grants."""
 
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
@@ -301,4 +302,71 @@ def test_refresh_never_commands():
         ble.async_send_dp_raw.assert_not_awaited()
         assert (ble.calls, cloud.calls) == (0, 0)
         await c.async_shutdown()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case, expected', [
+    ('success', 'accepted'), ('failure', 'rejected'),
+    ('denied', 'rejected'), ('unconfirmed', 'rejected'),
+    ('offline', 'uncertain'),  # Dispatcher loses continuity even though exchange was skipped.
+    ('unlock', 'rejected'), ('h01', 'rejected'),
+    *[(case, 'uncertain') for case in (
+        'missing', 'presence', 'report', 'history', 'unmatched', 'duplicate',
+        'conflict', 'wrong_dp', 'wrong_type', 'numeric', 'empty', 'reconnect',
+        'disconnected', 'timeout', 'revoked', 'stale_generation',
+    )],
+])
+def test_manual_lock_contract(case, expected):
+    from custom_components.tuya_ble_lock.manual_lock import ManualLock, Response
+
+    async def run():
+        c, ble, cloud = monitor()
+        before = c.state.copy()
+        requests = []
+
+        async def exchange(request):
+            requests.append(request)
+            if case == 'timeout':
+                raise TimeoutError
+            if case == 'reconnect':
+                ble.connection_generation += 1
+            if case == 'disconnected':
+                ble.is_connected = False
+            reply = Response(request, 0, 46, 'bool', case != 'failure', 'response')
+            return {
+                'missing': (), 'presence': True, 'report': ({46: True},),
+                'history': (replace(reply, kind='history'),),
+                'unmatched': (replace(reply, request=replace(request)),),
+                'duplicate': (reply, reply),
+                'conflict': (reply, replace(reply, value=False)),
+                'wrong_dp': (replace(reply, dp=47),),
+                'wrong_type': (replace(reply, dp_type='enum'),),
+                'numeric': (replace(reply, value=1),),
+                'empty': (replace(reply, value=None),),
+                'stale_generation': (replace(reply, generation=1),),
+            }.get(case, (reply,))
+
+        if case == 'denied':
+            ble.grants.clear()
+            cloud.grants.clear()
+        if case == 'offline':
+            ble.is_connected = False
+        product = 'wzgi63aj' if case == 'h01' else '0w6ulw3t'
+        ble.async_control = ManualLock(product, ble, exchange).async_control
+        action = 'unlock' if case == 'unlock' else 'lock'
+
+        def authorize(binding):
+            return case != 'unconfirmed' and not (case == 'revoked' and requests)
+
+        assert await c.dispatcher.async_request(action, authorize=authorize) == expected
+        assert c.state == {**before, 'command_outcome': expected}
+        assert cloud.calls == 0
+        if case in ('denied', 'unconfirmed', 'offline', 'unlock', 'h01'):
+            assert not requests
+        else:
+            request, = requests
+            assert (request.dp, request.dp_type) == (46, 'bool')
+            assert request.value is True
+        await c.async_shutdown()
+
     asyncio.run(run())
