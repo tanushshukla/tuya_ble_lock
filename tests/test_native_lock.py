@@ -40,7 +40,7 @@ async def installation(tmp_path, *, grants=('lock', 'unlock'), product='0w6ulw3t
     cloud.subscribe = Mock(return_value=lambda: None)
     cloud.close = Mock(return_value=None)
     record = {'name': 'Fixture', 'product_id': product, 'tuya_entry_id': 'fixture'}
-    if product == '0w6ulw3t':
+    if product in ('0w6ulw3t', 'wzgi63aj'):
         record.update(uuid='synthetic-uuid01', login_key=b'sample'.hex(),
                       virtual_id=b'offline'.ljust(22, b'\0').hex())
     store = NS(devices={MAC: record}, async_load=AsyncMock())
@@ -65,10 +65,12 @@ def lock_id(hass):
     return er.async_get(hass).async_get_entity_id('lock', DOMAIN, f'{MAC}_lock')
 
 
-def test_unattended_service(tmp_path, synthetic_routes):
+@pytest.mark.parametrize('product', ['0w6ulw3t', 'wzgi63aj'], ids=['B208APRO', 'H01'])
+def test_unattended_service(tmp_path, synthetic_routes, product):
     async def run():
-        async with installation(tmp_path, grants=['lock']) as (hass, entry, ble, cloud):
+        async with installation(tmp_path, grants=['lock'], product=product) as (hass, entry, ble, cloud):
             c = entry.runtime_data.coordinators[MAC]
+            assert c.profile['product_id'] == product and c.profile['monitor_only']
             assert lock_id(hass) is None
             ble.grants.add('unlock')
             c.async_update_listeners()
@@ -100,12 +102,14 @@ def test_stale_after_acceptance(tmp_path, synthetic_routes):
     asyncio.run(run())
 
 
-def test_credential_services_do_not_mutate_store(tmp_path):
+@pytest.mark.parametrize('product', ['0w6ulw3t', 'wzgi63aj'], ids=['B208APRO', 'H01'])
+def test_credential_services_do_not_mutate_store(tmp_path, product):
     async def run():
-        async with installation(tmp_path, grants=[]) as (hass, entry, ble, cloud):
+        async with installation(tmp_path, grants=[], product=product) as (hass, entry, ble, cloud):
             assert lock_id(hass) is None
             ble._capabilities = Capabilities(binding_matches=True, _ble_read=True)
             c = entry.runtime_data.coordinators[MAC]
+            assert c.profile['product_id'] == product and c.profile['monitor_only']
             for action in (c.async_lock, c.async_unlock):
                 with pytest.raises(HomeAssistantError, match='rejected'):
                     await action()

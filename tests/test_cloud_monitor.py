@@ -106,7 +106,7 @@ async def setup(path, intervals=(15,), loading=False):
     clock = Clock()
     api = Transport(clock, details)
     async def load_locks(store):
-        store._data = {'devices': records}
+        return {'devices': records}
 
     async with installation(path) as (hass, entry, _, _):
         assert not entry.runtime_data.cloud_monitors
@@ -121,7 +121,7 @@ async def setup(path, intervals=(15,), loading=False):
         config = dict(client_id='private-client', secret='private-secret', bindings=bindings)
         hass.config_entries.async_update_entry(entry, data={'cloud_monitor': config})
         with (patch.object(cm, 'CloudAPI', return_value=api) as client,
-              patch.object(DeviceStore, 'async_load', load_locks),
+              patch.object(DeviceStore, '_read_inventory', load_locks),
               patch.object(cm, 'async_get_clientsession', return_value=object()),
               patch.object(cm, 'utcnow', lambda: clock.now),
               patch.object(cm, 'monotonic', lambda: clock.elapsed),

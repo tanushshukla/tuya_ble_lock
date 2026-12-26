@@ -394,6 +394,70 @@ async def test_independent_device_writers(tmp_path):
 
 
 @offline
+async def test_new_and_explicitly_empty_inventory(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    store = DeviceStore(hass)
+    await store.async_load()
+    assert store.inventory_missing and not store.devices
+    await store.async_add_device(MAC, BETA)
+    await store.async_remove_device(MAC)
+    await store.async_load()
+    assert not store.inventory_missing and not store.devices
+    await hass.async_stop(force=True)
+
+
+@offline
+async def test_add_before_load_keeps_registration(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    store = DeviceStore(hass)
+    await store.async_add_device(MAC, BETA)
+    assert store.get_device(MAC) == BETA
+    identity = store.registration(MAC)
+    await store.async_load()
+    assert identity and store.registration(MAC) == identity
+    await hass.async_stop(force=True)
+
+
+@pytest.mark.parametrize('broken', [None, b'{', {}, {'devices': []}, {'devices': {}, 'generations': []}])
+@offline
+async def test_unavailable_inventory_preserves_links(tmp_path, broken):
+    async with installation(tmp_path) as (hass, entry, *_):
+        data = entry.runtime_data
+        target = data.management.snapshot()['locks'][0]['target']
+        member, = (await data.directory.async_apply(0, dict(op='create', name='Kim')))['members']
+        await data.directory.async_apply(1, dict(op='assign', member_id=member['member_id'], target=target))
+        root = tmp_path / '.storage'
+        path = root / 'tuya_ble_lock_devices'
+        original = await asyncio.to_thread(path.read_bytes)
+        corrupt = broken if isinstance(broken, bytes) else json.dumps(
+            {**json.loads(original), 'data': broken}).encode()
+
+        def metadata():
+            return {p.name: p.read_bytes() for p in root.glob(f'{DOMAIN}.directory.{entry.entry_id}*')}
+
+        before = await asyncio.to_thread(metadata)
+        if broken is None:
+            await asyncio.to_thread(path.unlink)
+        else:
+            await asyncio.to_thread(path.write_bytes, corrupt)
+        try:
+            loaded = await hass.config_entries.async_reload(entry.entry_id)
+            assert await asyncio.to_thread(metadata) == before
+            if broken is None:
+                assert not loaded or not entry.runtime_data.management.snapshot()['editable']
+                assert not await asyncio.to_thread(path.exists)
+            else:
+                assert not loaded
+                assert await asyncio.to_thread(path.read_bytes) == corrupt
+        finally:
+            await asyncio.to_thread(path.write_bytes, original)
+            assert await hass.config_entries.async_reload(entry.entry_id)
+        snapshot = entry.runtime_data.management.snapshot()
+        assert snapshot['locks'][0]['target'] == target
+        assert not snapshot['assignments'][0]['orphaned']
+
+
+@offline
 async def test_uncertain_device_write(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     store = DeviceStore(hass)

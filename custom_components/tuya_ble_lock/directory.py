@@ -142,7 +142,7 @@ class Directory:
             self._data = deepcopy(data)
             self.editable = True
 
-    async def async_bind(self, identities: set[str]) -> dict[str, str]:
+    async def async_bind(self, identities: set[str], *, inventory_missing=False) -> dict[str, str]:
         """Reconcile at hub setup. Retired identities cannot reclaim old links."""
         async with self._lock:
             if not self.editable:
@@ -162,6 +162,10 @@ class Directory:
                         raise ValueError('Invalid retirements')
                     self._retired.update(retired)
                 saved = await store.async_load()
+                # A missing file is normal on first setup, but existing registrations
+                # require an explicit inventory before we can infer removals.
+                if inventory_missing and saved:
+                    raise ValueError('Missing device inventory')
                 if saved is None:
                     saved = {}
                 if (any(not re.fullmatch('[0-9a-f]{64}', k) or not _valid_id(v)

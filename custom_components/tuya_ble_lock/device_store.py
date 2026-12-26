@@ -15,9 +15,8 @@ import re
 from uuid import uuid4
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, STORAGE_KEY_DEVICES, STORAGE_VERSION
+from .const import DOMAIN, STORAGE_KEY_DEVICES
 from .directory import DirectoryStore
 
 _IDENTITY = ('uuid', 'virtual_id', 'product_id', 'device_id', 'tuya_entry_id', 'address',
@@ -26,8 +25,9 @@ _IDENTITY = ('uuid', 'virtual_id', 'product_id', 'device_id', 'tuya_entry_id', '
 
 class DeviceStore:
     def __init__(self, hass: HomeAssistant):
-        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DEVICES)
-        self._data: dict = {}
+        self._store = DirectoryStore(hass, STORAGE_KEY_DEVICES)
+        self._data: dict = {'devices': {}}
+        self.inventory_missing = True
         # Config flows use a different DeviceStore from the running hub. Retire
         # stale in-memory registrations immediately, even before HA reloads.
         domain = hass.data.setdefault(DOMAIN, {})
@@ -35,14 +35,23 @@ class DeviceStore:
         self._lock = domain.setdefault('device_store_lock', asyncio.Lock())
         self._loaded = {}
 
+    async def _read_inventory(self) -> dict | None:
+        data = await self._store.async_load()
+        if data is not None and (not isinstance(data.get('devices'), dict)
+                                 or not isinstance(data.get('generations', {}), dict)):
+            raise ValueError('Invalid device inventory')
+        return data
+
     async def async_load(self) -> None:
         async with self._lock:
-            self._data = await self._store.async_load() or {"devices": {}}
+            data = await self._read_inventory()
+            self.inventory_missing = data is None
+            self._data = {'devices': {}} if data is None else data
             self._loaded = self._changes.copy()
 
     @property
     def devices(self) -> dict[str, dict]:
-        return self._data.get("devices", {})
+        return self._data['devices']
 
     def get_device(self, mac: str) -> dict | None:
         return self.devices.get(mac.upper())
@@ -82,9 +91,7 @@ class DeviceStore:
     async def _mutate(self, mac, record, *, update=False):
         """Compare this address against disk, merging unrelated writers under one HA lock."""
         async with self._lock:
-            # Use the same checked atomic v1 adapter as the private directory.
-            store = DirectoryStore(self._store.hass, STORAGE_KEY_DEVICES)
-            latest = await store.async_load()
+            latest = await self._read_inventory()
             if latest is None:
                 latest = {'devices': {}}
             devices = latest['devices']
@@ -109,7 +116,8 @@ class DeviceStore:
             if rotate:
                 # Keep all loaded copies stale on uncertain write or cancellation.
                 self._changes[mac] = object()
-            await store.async_save(latest)
+            await self._store.async_save(latest)
+            self.inventory_missing = False
             # Preserve the exact record objects held by existing coordinators.
             if record is None:
                 self.devices.pop(mac, None)

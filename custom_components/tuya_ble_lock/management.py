@@ -78,7 +78,9 @@ class Management:
             identity = self._identity(mac, coordinator)
             if identity:
                 candidates[identity] = (mac, coordinator)
-        targets = await self.directory.async_bind(set(candidates))
+        targets = await self.directory.async_bind(
+            set(candidates), inventory_missing=self.data.device_store.inventory_missing
+        )
         for identity, target in targets.items():
             self._bindings[target] = (*candidates[identity], identity)
 

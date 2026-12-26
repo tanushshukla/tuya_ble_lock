@@ -1,5 +1,9 @@
 ## B208APRO and H01: experimental monitoring only
 
+**0.4.0b5 (changes since 0.4.0b4):** The new admin-only **Lock manager** sidebar panel adds read-only refresh, activity and readiness views, and a private household directory. Assignments record intent only. Both models still lack native lock entities, Lock and Unlock, credential enrollment, revocation and readback. If device storage is unreadable, restore it before reloading the hub. Back up and roll back the component, configuration, registries, dashboards and private stores together (see [Lock manager](#lock-manager-administrators)).
+
+**Privacy:** Avoid Home Assistant WebSocket debug logging while using the panel. Home Assistant can log raw request fields and response snapshots, including household names and assignments.
+
 **0.4.0b4:** Smart Lock (H01), product `wzgi63aj`, supports the Bluetooth monitor setup flow. In **Add Integration → Tuya BLE Lock**, select the official Tuya account, confirm the lock's Virtual ID and Bluetooth address, then use **Configure → Import Security V2 keys** over HTTPS. The lock must advertise bound Security V2. The H01 profile reads battery (DP8) and raw motor reports (DP47). Physical direction and door position are unverified. Developer cloud polling, controls and credential management are disabled for H01. Back up before upgrading; older versions may load a generic control profile for H01, so restore the matching pre-registration backup if rolling back.
 
 This fork of [tkhadimullin/tuya_ble_lock](https://github.com/tkhadimullin/tuya_ble_lock) adds an opt-in profile for product `0w6ulw3t`. The upstream README lists the license as MIT.
