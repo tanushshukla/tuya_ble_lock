@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import hashlib
 
 from .cloud_identity import resolve_device_id
-from .device_profiles import selected_device, valid_address
+from .device_profiles import MONITOR_PRODUCTS, selected_device, valid_address
 
 
 def key_status(*values):
@@ -90,10 +90,10 @@ class Capabilities:
     def for_target(cls, record, address, entries, profile, *,
                    ble_authenticated=False, ble_available=False):
         """Authentication must refer to this exact provisioned BLE session."""
-        if (not valid_address(address) or record.get('product_id') != '0w6ulw3t'
+        if (not valid_address(address) or record.get('product_id') not in MONITOR_PRODUCTS
                 or record.get('address', address.upper()) != address.upper()
                 or record.get('category', 'jtmspro') != 'jtmspro'
-                or profile.get('product_id') != '0w6ulw3t'
+                or profile.get('product_id') != record['product_id']
                 or profile.get('category') != 'jtmspro'
                 or profile.get('monitor_only') is not True):
             return cls()
@@ -110,6 +110,7 @@ class Capabilities:
         device_id = record.get('device_id')
         current = selected_device(entries, record.get('tuya_entry_id'), device_id)
         matches = (current is not None and record.get('category') == current['category']
+                   and record['product_id'] == current['product_id']
                    and record.get('address') == address.upper() and uuid == current['uuid']
                    and virtual == device_id.encode().ljust(22, b'\0')
                    and login == current['local_key'][:6].encode())

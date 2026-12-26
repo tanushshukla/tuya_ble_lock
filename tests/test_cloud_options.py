@@ -17,7 +17,7 @@ PROJECT = dict(client_id='private-client', secret='private-secret')
 
 
 @asynccontextmanager
-async def options(path):
+async def options(path, *, sibling_product='0w6ulw3t'):
     records, details = {}, {}
     for i in range(5):
         mac = f'02:00:00:00:00:{6+i:02X}'
@@ -27,6 +27,11 @@ async def options(path):
         details[device] = dict(id=device, category='jtmspro', uid='private-user',
                                uuid=records[mac]['uuid'], product_id='0w6ulw3t',
                                local_key='sample-key-12345')
+    if sibling_product != '0w6ulw3t':
+        address = list(records)[1]
+        records[address].update(product_id=sibling_product, category='jtmspro',
+                                tuya_entry_id='account', device_id='offline1', address=address)
+        details['offline1']['product_id'] = sibling_product
     manager = NS(device_map={k: NS(**v) for k, v in details.items()})
     accounts = [NS(entry_id=k, title=k, domain='tuya', runtime_data=NS(manager=manager),
                    state='loaded') for k in ('other', 'account')]

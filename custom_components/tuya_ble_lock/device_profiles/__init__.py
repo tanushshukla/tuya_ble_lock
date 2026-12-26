@@ -14,6 +14,8 @@ from pathlib import Path
 
 _LOGGER = logging.getLogger(__name__)
 _PROFILES_DIR = Path(__file__).parent
+H01 = 'wzgi63aj'
+MONITOR_PRODUCTS = ('0w6ulw3t', H01)
 
 BATTERY_STATE_MAP = {
     0: "high",
@@ -70,7 +72,7 @@ def valid_address(address):
 
 
 def from_sharing(entries, device_id):
-    """Read only the selected B208APRO from an existing Tuya SDK session."""
+    """Read only the selected monitor product from an existing Tuya SDK session."""
     if not isinstance(device_id, str) or not 0 < len(device_id) <= 22 or not device_id.isascii() or not device_id.isprintable():
         return None
     matches = []
@@ -86,19 +88,20 @@ def from_sharing(entries, device_id):
         return None
     device = matches[0]
     if (getattr(device, 'category', None) != 'jtmspro' or getattr(device, 'id', None) != device_id
-            or getattr(device, 'product_id', None) != '0w6ulw3t'):
+            or getattr(device, 'product_id', None) not in MONITOR_PRODUCTS):
         return None
     key = getattr(device, 'local_key', None)
     uuid = getattr(device, 'uuid', None)
     if not all(isinstance(v, str) and v.isascii() and len(v) == 16 for v in (key, uuid)):
         return None
     return dict(device_id=device_id, product_id=device.product_id, category=device.category,
-                name=getattr(device, 'name', None) or 'B208APRO', uuid=uuid, local_key=key)
+                name=getattr(device, 'name', None) or ('H01' if device.product_id == H01 else 'B208APRO'),
+                uuid=uuid, local_key=key)
 
 
 def verified_device(mac, data, selected_mac, selected_id):
     """Check user-selected identifiers and required fields before storage."""
-    return (mac.upper() == selected_mac.upper() and data.get('product_id') == '0w6ulw3t'
+    return (mac.upper() == selected_mac.upper() and data.get('product_id') in MONITOR_PRODUCTS
             and data.get('device_id') == selected_id and 0 < len(selected_id.encode()) <= 22
             and len((data.get('uuid') or '').encode()) == 16
             and len((data.get('local_key') or '').encode()) == 16)
@@ -126,7 +129,7 @@ def monitor_record(entries, device_id, address, selected_mac, devices, *, entry_
         data = from_sharing(entries, device_id)
     else:
         data = selected_device(entries, entry_id, device_id)
-    if not data or not verified_device(address, data, selected_mac, device_id):
+    if not data or (data['product_id'] == H01 and not entry_id) or not verified_device(address, data, selected_mac, device_id):
         return None
     virtual_id = device_id.encode().ljust(22, b'\0').hex()
     if any(

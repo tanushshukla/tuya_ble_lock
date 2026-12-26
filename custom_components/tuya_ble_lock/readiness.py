@@ -58,7 +58,8 @@ def readiness(entries, devices, mac, binding, session):
         return result
     result['identity'] = 'Could not verify registration'
     if (getattr(device, 'id', None) != device_id or getattr(device, 'uuid', None) != record.get('uuid')
-            or getattr(device, 'product_id', None) != '0w6ulw3t' or getattr(device, 'category', None) != 'jtmspro'):
+            or getattr(device, 'product_id', None) != record.get('product_id')
+            or getattr(device, 'category', None) != 'jtmspro'):
         return result
     local = key_status(getattr(device, 'local_key', None))
     if local != 'Available':

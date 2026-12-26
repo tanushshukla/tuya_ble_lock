@@ -53,6 +53,53 @@ def client(**changes):
               get_device_credentials=AsyncMock(return_value=NS(**dict(PAIR, **changes))))
 
 
+def test_h01_registration_is_read_only_and_product_scoped():
+    from custom_components.tuya_ble_lock.device_profiles import monitor_record, _load_profile_sync
+    from custom_components.tuya_ble_lock.capabilities import Capabilities
+
+    device = NS(id='offline', category='jtmspro', **PAIR)
+    device.product_id = 'wzgi63aj'
+    entry = NS(entry_id='account', state='loaded', runtime_data=NS(manager=NS(device_map={'offline': device})))
+    record = monitor_record([entry], 'offline', MAC, MAC, {}, entry_id='account')
+    assert record and record['product_id'] == 'wzgi63aj'
+    profile = _load_profile_sync('wzgi63aj')
+    assert profile['monitor_only'] and set(profile['state_map']) == {'8', '47'}
+    caps = Capabilities.for_target(record, MAC, [entry], profile, ble_authenticated=True, ble_available=True)
+    assert caps.binding_matches and caps.allows('ble', 'read')
+    assert not any(caps.allows('ble', action) for action in ('lock', 'unlock'))
+    assert not Capabilities.for_target(record, MAC, [entry], _load_profile_sync('0w6ulw3t')).binding_matches
+    device.product_id = '0w6ulw3t'
+    assert not Capabilities.for_target(record, MAC, [entry], profile).binding_matches
+
+
+def test_h01_import_rejects_other_product_and_never_uses_classic(tmp_path):
+    async def run():
+        async with cloud_options(tmp_path, sibling_product='wzgi63aj') as s:
+            for entry in s.accounts:
+                entry.data = {'token_info': {'uid': UID}}
+            address = list(s.records)[1]
+            session = s.entry.runtime_data.coordinators[address]._session
+            assert session.requires_v2 and not session.can_persist
+            flow = s.ce.options
+            fid = (await flow.async_init(s.entry.entry_id))['flow_id']
+            settings = await flow.async_configure(fid, {'mac': address})
+            assert 'enabled' not in settings['data_schema'].schema
+            assert settings['description_placeholders']['identity'] == 'Verified'
+            flow.async_abort(fid)
+            for product in ('0w6ulw3t', 'wzgi63aj'):
+                mobile = client(device_id='offline1', uuid=s.records[address]['uuid'], product_id=product)
+                with patch(CLIENT, return_value=mobile):
+                    out = await flow.async_configure(await form(s, mac=address), LOGIN.copy())
+                if product == '0w6ulw3t':
+                    assert out['type'] == 'abort' and 'ble_bindings' not in s.entry.data
+                else:
+                    assert out['type'] == 'create_entry'
+            session = s.entry.runtime_data.coordinators[address]._session
+            assert session.can_persist and session.requires_v2
+            assert not s.entry.runtime_data.cloud_monitors and not s.writes
+    asyncio.run(run())
+
+
 def test_monitor_persistence(tmp_path):
     from homeassistant.helpers import entity_registry as er
     from custom_components.tuya_ble_lock.switch import TuyaBLEPersistentConnectionSwitch

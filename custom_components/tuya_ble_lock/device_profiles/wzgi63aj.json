@@ -1,0 +1,10 @@
+{
+  "model": "H01", "product_id": "wzgi63aj", "category": "jtmspro",
+  "name": "Smart Lock (H01)", "monitor_only": true,
+  "capabilities": {"ble": ["read"], "tuya": []},
+  "entities": {"battery_sensor": {"dp": [8]}},
+  "state_map": {
+    "8": {"key": "battery_percent", "parse": "battery_percent"},
+    "47": {"key": "motor_report", "parse": "motor_report"}
+  }
+}

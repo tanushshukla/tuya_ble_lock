@@ -1,9 +1,9 @@
 {
   "config": {
     "step": {
-      "user": {"menu_options": {"monitor": "ICCSSI B208APRO (experimental monitoring)", "cloud_login": "Other locks: Tuya cloud login"}},
+      "user": {"menu_options": {"monitor": "B208APRO or H01 (experimental monitoring)", "cloud_login": "Other locks: Tuya cloud login"}},
       "monitor": {
-        "title": "Monitor one ICCSSI B208APRO",
+        "title": "Monitor one B208APRO or H01",
         "description": "Set up the official Tuya integration first. Wake the lock and check both identifiers in Smart Life. Authentication is experimental. No lock controls will be added.",
         "data": {"tuya_entry_id": "Official Tuya account", "device_id": "Virtual ID", "address": "Bluetooth address (colon-separated)", "confirm": "I verified both identifiers belong to this lock"}
       },
@@ -26,7 +26,7 @@
       "auth_key_failed": "Could not connect to Tuya cloud. Check your credentials, country code, and region."
     },
     "abort": {
-      "manual_monitor": "Use Add Integration to select a B208APRO manually.",
+      "manual_monitor": "Use Add Integration to select a B208APRO or H01 manually.",
       "invalid_monitor": "Check your Tuya account, both identifiers and Bluetooth reception. The lock may already be configured.",
       "already_configured": "This lock is already configured.",
       "single_instance_allowed": "A Tuya BLE Lock hub is already configured. New locks are added automatically via Bluetooth discovery.",
@@ -39,7 +39,7 @@
   "options": {
     "step": {
       "init": {
-        "title": "B208APRO Bluetooth and cloud monitoring",
+        "title": "Bluetooth monitoring · B208APRO and H01",
         "description": "Select one registered lock. Monitoring is off by default.",
         "data": {"mac": "Registered lock"}
       },
@@ -77,7 +77,7 @@
       "ble_failed": "Could not import both keys. Check the Smart Life EU sign-in details and device access.",
       "ble_reload": "Bluetooth settings saved. Reload the hub to apply them.",
       "closed": "Report view closed. No settings changed.",
-      "no_locks": "Register a B208APRO first.",
+      "no_locks": "Register a B208APRO or H01 first.",
       "already_off": "Monitoring is already off.",
       "changed": "The hub changed. Reopen Configure and try again.",
       "identity": "Check that the chosen official account is loaded and matches the registration and EU project device.",

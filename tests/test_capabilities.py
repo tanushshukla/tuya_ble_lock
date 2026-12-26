@@ -104,6 +104,25 @@ def test_legacy_reads_without_tuya():
         assert not Capabilities.for_target(saved, MAC, [], _load_profile_sync('0w6ulw3t')).allows('ble', 'read')
 
 
+@pytest.mark.parametrize('service, accepted', [(b'', False), (bytes.fromhex('41040008'), False),
+                                              (bytes.fromhex('490c0008'), True)])
+def test_h01_requires_bound_v2_advertisement(service, accepted):
+    store = Mock(devices={}, async_load=AsyncMock(), async_add_device=AsyncMock())
+    handler = Mock(_async_current_entries=lambda: [], async_set_unique_id=AsyncMock())
+    handler.hass.config_entries.async_entries.return_value = [account(product_id='wzgi63aj')]
+    fd = '0000fd50-0000-1000-8000-00805f9b34fb'
+    info = NS(address=MAC, service_uuids=[fd], service_data={fd: service}, manufacturer_data={})
+    data = dict(tuya_entry_id='first', device_id=shared_id, address=MAC, confirm=True)
+    with patch.object(flow, 'DeviceStore', return_value=store), patch.object(
+            flow.bluetooth, 'async_last_service_info', return_value=info):
+        asyncio.run(flow.TuyaBLELockConfigFlow.async_step_monitor(handler, data))
+    if accepted:
+        assert store.async_add_device.await_args.args[1]['product_id'] == 'wzgi63aj'
+    else:
+        store.async_add_device.assert_not_awaited()
+        handler.async_abort.assert_called_once_with(reason='invalid_monitor')
+
+
 def test_flow_persists_selection():
     entries = [account(), account('second')]
     store = Mock(devices={}, async_load=AsyncMock(), async_add_device=AsyncMock())

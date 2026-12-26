@@ -8,6 +8,7 @@ from tuya_mobile.password_client import _walk
 
 from .capabilities import key_status
 from .cloud_identity import valid_device_id
+from .device_profiles import MONITOR_PRODUCTS
 
 _EU = 'https://a1.tuyaeu.com/api.json'
 _ACTIONS = ('thing.m.user.username.token.get', 'thing.m.user.email.password.login', 'thing.m.device.get')
@@ -76,7 +77,7 @@ async def async_fetch_pair(hass, email, password, country, device_id, *, current
         if not isinstance(login.uid, str) or not login.uid.strip() or login.uid != current_uid():
             raise ValueError('account')
         pair = await client.get_device_credentials(device_id)
-        if (pair.device_id == device_id and pair.product_id == '0w6ulw3t'
+        if (pair.device_id == device_id and pair.product_id in MONITOR_PRODUCTS
                 and isinstance(pair.uuid, str) and len(pair.uuid) == 16 and pair.uuid.isascii()
                 and key_status(pair.local_key) == key_status(pair.sec_key) == 'Available'):
             return dict(device_id=device_id, product_id=pair.product_id, uuid=pair.uuid,

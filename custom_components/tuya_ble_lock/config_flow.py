@@ -31,7 +31,7 @@ from .const import (
     CONF_TUYA_REGION,
 )
 from .device_store import DeviceStore
-from .device_profiles import monitor_record, selected_device
+from .device_profiles import H01, MONITOR_PRODUCTS, monitor_record, selected_device
 from .provisioning import async_fetch_pair
 from .readiness import readiness
 from .tuya_cloud import async_fetch_auth_key
@@ -133,7 +133,7 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         local_key = cloud_result.get("local_key", "")
         device_id = cloud_result.get("device_id", "")
         product_id = cloud_result.get("product_id", "")
-        if product_id == '0w6ulw3t':
+        if product_id in MONITOR_PRODUCTS:
             return self.async_abort(reason='manual_monitor')
         name = cloud_result.get("name") or self._name or self._mac
         uuid = cloud_result.get("uuid") or self._uuid or ""
@@ -182,7 +182,7 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_menu(step_id='user', menu_options=['monitor', 'cloud_login'])
 
     async def async_step_monitor(self, user_input=None):
-        """Add one owner-confirmed B208APRO without a separate cloud login."""
+        """Add one owner-confirmed monitor without a separate cloud login."""
         if user_input is None:
             accounts = {
                 entry.entry_id: f'{entry.title} ({entry.entry_id[-6:]})'
@@ -212,6 +212,10 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         if not record:
             return self.async_abort(reason='invalid_monitor')
+        if record['product_id'] == H01:
+            service = info.service_data.get(fd50) or b''
+            if len(service) < 4 or service[0] & 0xF9 != 0x49 or not service[1] & 0x08:
+                return self.async_abort(reason='invalid_monitor')
         manufacturer = info.manufacturer_data.get(0x07D0)
         if info.service_data.get(fd50) and manufacturer and len(manufacturer) >= 20:
             try:
@@ -263,7 +267,7 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _create_hub_with_device(self, cloud_result: dict):
         """Create the hub entry and add the first device."""
-        if cloud_result.get('product_id') == '0w6ulw3t':
+        if cloud_result.get('product_id') in MONITOR_PRODUCTS:
             return self.async_abort(reason='manual_monitor')
         auth_key = cloud_result.get("auth_key", "")
         local_key = cloud_result.get("local_key", "")
@@ -381,7 +385,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             self._revision = runtime.cloud_revision
             self._original = self._stamp()
             locks = {mac: f'{c.device_name} ({mac})' for mac, c in runtime.coordinators.items()
-                     if runtime.device_store.devices[mac].get('product_id') == '0w6ulw3t'}
+                     if runtime.device_store.devices[mac].get('product_id') in MONITOR_PRODUCTS}
             for mac in self._bindings:  # Allow offline removal of a stale binding.
                 locks.setdefault(mac, mac)
             for mac in self._ble_bindings:
@@ -406,8 +410,9 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
     async def async_step_settings(self, user_input=None):
         if not self._current():
             return self.async_abort(reason='changed')
+        local_only = self._owner().device_store.devices.get(self._mac, {}).get('product_id') == H01
         if user_input is None:
-            fields = {vol.Required('enabled', default=self._mac in self._bindings): bool}
+            fields = {} if local_only else {vol.Required('enabled', default=self._mac in self._bindings): bool}
             if self._mac in self._owner().cloud_monitors:
                 fields[vol.Optional('show_reports', default=False)] = bool
             runtime = self._owner()
@@ -426,6 +431,8 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             return await self.async_step_ble_import()
         if user_input.get('ble_action') == 'remove':
             return await self.async_step_ble_remove()
+        if local_only:
+            return self.async_abort(reason='closed')
         if user_input.get('show_reports'):
             return await self.async_step_reports()
         if user_input['enabled']:

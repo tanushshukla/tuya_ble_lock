@@ -22,7 +22,7 @@ from . import ble_protocol
 from .ble_protocol import parse_dp_report, parse_dp_report_v3, parse_frames
 from .capabilities import Capabilities, imported_material, v2_material
 from .cloud_identity import resolve_device_id
-from .device_profiles import valid_address
+from .device_profiles import H01, MONITOR_PRODUCTS, valid_address
 from .device_store import DeviceStore
 from .const import (
     SERVICE_UUID,
@@ -103,7 +103,7 @@ class TuyaBLELockSession:
         self._generation = 0
         self._hub_entry = hub_entry
         self.provisioned = monitor_only and self._address in self._ble_bindings
-        self._requires_v2 = self.provisioned
+        self._requires_v2 = self.provisioned or self._record.get('product_id') == H01
         self._v2_fingerprint: bytes | None = None
         self._binding_retired = False
         self._login_flag = SEC_LOGIN_KEY
@@ -706,7 +706,11 @@ class TuyaBLELockSession:
         return (
             valid_address(self._address)
             and self._record.get('address', self._address) == self._address
-            and self._record.get('product_id') == '0w6ulw3t'
+            and self._record.get('product_id') in MONITOR_PRODUCTS
+            and self._profile.get('product_id', '0w6ulw3t') == self._record['product_id']
+            and (self._record['product_id'] != H01 or (self._record.get('tuya_entry_id')
+                 and device_id and self._record.get('address') == self._address
+                 and self._record.get('category') == 'jtmspro'))
             and self._record.get('category', 'jtmspro') == 'jtmspro'
             and self._record.get('uuid') == self._device_uuid
             and isinstance(self._device_uuid, str) and self._device_uuid.isascii()

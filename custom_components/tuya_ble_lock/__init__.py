@@ -27,7 +27,7 @@ from .const import (
 from .credential_store import CredentialStore
 from .cloud_monitor import build_monitors
 from .device_store import DeviceStore
-from .device_profiles import async_load_profile
+from .device_profiles import MONITOR_PRODUCTS, async_load_profile
 from .models import TuyaBLELockData
 from .sharing import SharingAdapter
 
@@ -232,7 +232,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             login_key = bytes.fromhex(dev_data.get('login_key', ''))
             virtual_id = bytes.fromhex(dev_data.get('virtual_id', ''))
             device_uuid = dev_data.get('uuid', '')
-            if dev_data.get('product_id') == '0w6ulw3t' and (
+            if dev_data.get('product_id') in MONITOR_PRODUCTS and (
                 not isinstance(device_uuid, str) or len(device_uuid) != 16 or not device_uuid.isascii()
                 or len(login_key) != 6 or len(virtual_id) != 22 or not virtual_id.rstrip(b'\0')
                 or login_key.hex() != dev_data['login_key']
@@ -243,7 +243,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.warning('Skipping device with invalid stored credentials')
             continue
         ble_device = bluetooth.async_ble_device_from_address(hass, mac, connectable=True)
-        if not ble_device and dev_data.get('product_id') != '0w6ulw3t':
+        if not ble_device and dev_data.get('product_id') not in MONITOR_PRODUCTS:
             _LOGGER.debug("BLE device %s not available at startup, skipping", mac)
             continue
 
@@ -251,8 +251,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device_name = dev_data.get("name", mac)
 
         profile = await async_load_profile(hass, product_id)
-        if product_id == '0w6ulw3t' and not profile.get('monitor_only'):
-            _LOGGER.error('B208APRO monitoring profile missing; skipping device')
+        if product_id in MONITOR_PRODUCTS and (profile.get('monitor_only') is not True
+                or profile.get('product_id') != product_id or profile.get('category') != 'jtmspro'):
+            _LOGGER.error('Monitoring profile missing or mismatched; skipping device')
             continue
         profiles[mac] = profile
 

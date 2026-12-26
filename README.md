@@ -1,4 +1,6 @@
-## ICCSSI B208APRO: experimental monitoring only
+## B208APRO and H01: experimental monitoring only
+
+**0.4.0b4:** Smart Lock (H01), product `wzgi63aj`, supports the Bluetooth monitor setup flow. In **Add Integration → Tuya BLE Lock**, select the official Tuya account, confirm the lock's Virtual ID and Bluetooth address, then use **Configure → Import Security V2 keys** over HTTPS. The lock must advertise bound Security V2. The H01 profile reads battery (DP8) and raw motor reports (DP47). Physical direction and door position are unverified. Developer cloud polling, controls and credential management are disabled for H01. Back up before upgrading; older versions may load a generic control profile for H01, so restore the matching pre-registration backup if rolling back.
 
 This fork of [tkhadimullin/tuya_ble_lock](https://github.com/tkhadimullin/tuya_ble_lock) adds an opt-in profile for product `0w6ulw3t`. The upstream README lists the license as MIT.
 

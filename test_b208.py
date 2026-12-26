@@ -69,7 +69,7 @@ class B208Tests(unittest.TestCase):
             "async_step_monitor",
             bluetooth=bluetooth,
             DeviceStore=lambda _: store,
-            monitor_record=profiles.monitor_record,
+            monitor_record=profiles.monitor_record, H01=profiles.H01,
         )
         result = asyncio.run(
             step(flow, dict(device_id=dev.id, address=mac, confirm=True))
