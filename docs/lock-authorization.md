@@ -1,0 +1,55 @@
+# Lock operation authorization — 2026-12-26
+
+Both products remain monitor-only. All seven operations below are outstanding
+on both `ble` and `tuya`, including credential listing. Passive BLE reports
+continue under the existing session checks.
+
+## Evidence and platform limits
+
+| Product | Prior product evidence | Unresolved |
+| --- | --- | --- |
+| [B208APRO](../custom_components/tuya_ble_lock/device_profiles/0w6ulw3t.json) | Official schema includes DP46 and DP71. The monitor maps DP8 and DP47. | Field presence establishes neither direction-specific control nor credential access. |
+| [H01](../custom_components/tuya_ble_lock/device_profiles/wzgi63aj.json) | Only DP8, DP47 and DP40 verified; the monitor maps DP8 and DP47. | No verified management contract. DP40 remains unmapped. |
+
+Product evidence comes from prior checks; no private account schemas are
+published here. Vendor investigation is pending. No grant for Linux BLE has
+been confirmed. No independently authorized Tuya API for these operations
+has been established for either product.
+
+- Tuya's [Data Point Reference](https://developer.tuya.com/en/docs/iot/ble?id=K9ow3vcpn71ua)
+  describes generic device protocol concepts including hardware IDs, validity
+  periods and enrollment progress. It cannot establish a product's implementation.
+- [Bluetooth Smart Lock](https://developer.tuya.com/en/docs/app-development/bluetoothlock?id=Ka6o1i4rkvfhc)
+  describes the Android Smart App SDK, including synchronization, Bluetooth
+  connection and result callbacks. Android app access does not confer a Home
+  Assistant authorization on Linux or an independent cloud permission.
+
+## Required evidence for each product and route
+
+Each row requires vendor documentation for the exact operation on that
+product and platform, plus a current vendor grant scoped to the account,
+registration, action and route. The table describes requirements; vendor
+scope names and grant formats remain unconfirmed.
+
+| Action | Missing permission and contract | Required confirmation |
+| --- | --- | --- |
+| `lock` | Explicit lock direction | Fresh authoritative locked-state evidence and supervised outside-handle validation |
+| `unlock` | Explicit unlock direction | Fresh authoritative unlocked-state evidence and supervised outside-handle validation |
+| `list_credentials` | Read inventory by type and device slot | Fresh complete authoritative inventory for this registration |
+| `enroll_fingerprint` | Add fingerprint with device-guided enrollment | Final result and fresh readback of assigned fingerprint slot and member link |
+| `remove_fingerprint` | Delete a verified fingerprint slot | Fresh complete readback confirming removal of that fingerprint |
+| `enroll_pin` | Add PIN through a safe vendor input path | Final result and fresh readback of PIN slot and member link without PIN value |
+| `remove_pin` | Delete a verified PIN slot | Fresh complete readback confirming removal of that PIN credential |
+
+`allowed(product, action, route, binding)` requires a server-resolved
+`product_id` and `grant`. Its verifier registry is empty. A future verifier
+must independently match the live account and registration, validate grant
+authenticity, scope, expiry and revocation, and reject stale or ambiguous
+targets. Recheck immediately before dispatch alongside admin permission and
+explicit confirmation for physical changes. Never infer access from a session,
+schema or caller-provided flags. Never reuse another model's commands.
+
+Acceptance alone leaves state unconfirmed. A motor observation cannot establish
+door closure. After handoff, lost confirmation means uncertain outcome; do not
+resend or switch routes. Use Smart Life for enrollment while verification is
+pending. Keep PINs and biometric material out of Home Assistant storage and logs.

@@ -1,10 +1,18 @@
-"""Read-only B208APRO capability snapshots. Never infer permission from a schema."""
+"""Monitor capabilities and the scope of separately authorized operations."""
 
 from dataclasses import dataclass
 import hashlib
 
 from .cloud_identity import resolve_device_id
 from .device_profiles import MONITOR_PRODUCTS, selected_device, valid_address
+
+
+# These names describe requests, never permissions. Passive BLE read stays separate.
+MANAGEMENT_ACTIONS = (
+    'lock', 'unlock', 'list_credentials', 'enroll_fingerprint',
+    'remove_fingerprint', 'enroll_pin', 'remove_pin',
+)
+MANAGEMENT_ROUTES = ('ble', 'tuya')
 
 
 def key_status(*values):
