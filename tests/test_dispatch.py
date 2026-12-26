@@ -27,13 +27,17 @@ def confirmed(c, action):
     return c.dispatcher.async_request(action, authorize=lambda binding: True)
 
 
-def test_timeout_after_handoff():
+def test_timeout_after_handoff(monkeypatch):
+    monkeypatch.setattr(dispatch, 'ACK_TIMEOUT_S', 0.02)
+
     async def run():
         c, ble, cloud = monitor()
         fallback = cloud.async_control = AsyncMock()
-        ble.result = TimeoutError()
-        outcome = await confirmed(c, 'lock')
+        ble.release.clear()  # No response or adapter timeout.
+        outcome = await asyncio.wait_for(confirmed(c, 'lock'), 1)
         assert outcome == 'uncertain' and fallback.await_count == 0
+        assert c.state['command_outcome'] == 'uncertain'
+        assert not c._op_lock.locked()
         assert ble.calls == 1
     asyncio.run(run())
 
@@ -48,6 +52,36 @@ def test_disconnect_before_acknowledgement():
         ble.release.set()
         assert await active == 'uncertain'
         assert (ble.calls, cloud.calls) == (1, 0)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('transport', ['ble', 'tuya'])
+def test_reconnect_before_acknowledgement(transport):
+    async def run():
+        c, ble, cloud = monitor()
+        ble.authenticated = transport == 'ble'
+        route = ble if ble.authenticated else cloud
+        route.release.clear()
+        active = asyncio.create_task(confirmed(c, 'unlock'))
+        await asyncio.wait_for(route.started.wait(), 1)
+        route.is_connected = route.authenticated = route.available = False
+        route.connection_generation += 1
+        route.is_connected = route.authenticated = route.available = True
+        route.release.set()
+        assert await active == 'uncertain'
+        assert c.state['command_outcome'] == 'uncertain'
+        assert route.calls == 1 and ble.calls + cloud.calls == 1
+        assert not c._op_lock.locked()
+    asyncio.run(run())
+
+
+def test_missing_connection_generation_denies_dispatch():
+    async def run():
+        c, ble, cloud = monitor()
+        del ble.connection_generation, cloud.connection_generation
+        assert not c.dispatcher.eligible('lock')
+        assert await confirmed(c, 'lock') == 'rejected'
+        assert ble.calls == cloud.calls == 0
     asyncio.run(run())
 
 
@@ -66,6 +100,7 @@ def test_handoff_rechecks_grant():
 class Route:
     def __init__(self, name):
         self.name = name
+        self.connection_generation = 0
         self.actions = []
         self.grants = {'lock', 'unlock'}
         self.authenticated = self.available = self.is_connected = True

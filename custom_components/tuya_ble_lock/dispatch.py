@@ -4,10 +4,18 @@ import asyncio
 
 from . import authorization
 
+ACK_TIMEOUT_S = 10.0
+
 
 def _binding(coordinator) -> dict | None:
     """No verified live vendor account/registration/grant resolver exists yet."""
     return None
+
+
+def _generation(route) -> int | None:
+    """Control adapters must advance this counter on every loss of continuity."""
+    value = getattr(route, 'connection_generation', None)
+    return value if type(value) is int and value >= 0 else None
 
 
 class Dispatcher:
@@ -24,10 +32,12 @@ class Dispatcher:
         product = c.profile['product_id']
         ble = c._session
         if ble.authenticated and authorization.allowed(product, action, 'ble', binding):
-            return ble
+            if (generation := _generation(ble)) is not None:
+                return ble, generation
         cloud = c._entry.runtime_data.sharing.get(c.mac)
         if cloud is not None and cloud.available and authorization.allowed(product, action, 'tuya', binding):
-            return cloud
+            if (generation := _generation(cloud)) is not None:
+                return cloud, generation
         return None
 
     def eligible(self, action: str) -> bool:
@@ -51,16 +61,23 @@ class Dispatcher:
                     binding = self.binding()
                     if not binding or authorize(binding) is not True:
                         return outcome
-                    route = self._route(action, binding)
+                    selected = self._route(action, binding)
                 except Exception:
                     return outcome
-                if route is None:
+                if selected is None:
                     return outcome
+                route, generation = selected
                 local = route is c._session
                 outcome = 'uncertain'
                 try:
-                    acknowledged = await route.async_control(action)
+                    # Adapters must propagate cancellation and never retry a handoff.
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + ACK_TIMEOUT_S
+                    async with asyncio.timeout_at(deadline):
+                        acknowledged = await route.async_control(action)
                     # A late response cannot establish success after a lost session.
+                    if loop.time() >= deadline or _generation(route) != generation:
+                        return outcome
                     if local:
                         if route is not c._session or not route.is_connected or not route.authenticated:
                             return outcome
