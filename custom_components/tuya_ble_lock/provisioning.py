@@ -38,13 +38,21 @@ class _StrictClient(TuyaPasswordClient):
     async def _mobile_call(self, action, version, payload):
         result = await super()._mobile_call(action, version, payload)
         if action == _ACTIONS[1]:
+            sessions = 0
             for row in _walk(result):
                 if 'uid' in row and 'userId' in row and row['uid'] != row['userId']:
                     raise ValueError('identity')
+                if (any(row.get(k) for k in ('sid', 'session', 'sessionId'))
+                        and any(row.get(k) for k in ('ecode', 'eCode', 'encryptCode'))
+                        and (row.get('uid') or row.get('userId'))):
+                    sessions += 1
+            if sessions != 1:
+                raise ValueError('identity')
         if action == _ACTIONS[2]:
             ids = ('devId', 'deviceId', 'id')
+            identity = {'uuid', 'productId', 'product_id', 'localKey', 'local_key', 'secKey', 'sec_key'}
             matches = [row for row in _walk(result) if any(row.get(k) == payload['devId'] for k in ids)
-                       and ('secKey' in row or 'sec_key' in row)]
+                       and not identity.isdisjoint(row)]
             if len(matches) != 1:
                 raise ValueError('identity')
             device = matches[0]

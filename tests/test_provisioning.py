@@ -215,7 +215,8 @@ def test_no_token_retry():
     assert http.post.call_count == 1
 
 
-@pytest.mark.parametrize('alias', [None, 'deviceId', 'local_key', 'sec_key', 'product_id', 'duplicate', 'userId'])
+@pytest.mark.parametrize('alias', [None, 'deviceId', 'local_key', 'sec_key', 'product_id', 'duplicate',
+                                   'userId', 'multiple_logins', 'partial_duplicate'])
 def test_sdk_uses_assigned_lookup_origin_only(tmp_path, alias):
     """Drive the installed SDK using synthetic responses at the HTTP boundary."""
     from custom_components.tuya_ble_lock import provisioning
@@ -230,6 +231,10 @@ def test_sdk_uses_assigned_lookup_origin_only(tmp_path, alias):
                     localKey=PAIR['local_key'], secKey=PAIR['sec_key'])]
     if alias == 'userId':
         replies[1]['userId'] = 'other-user'
+    elif alias == 'multiple_logins':
+        replies[1] = [replies[1], dict(sessionId='another', userId='other-user', eCode='another')]
+    elif alias == 'partial_duplicate':
+        replies[-1] = [replies[-1], dict(deviceId='offline', uuid='T'*16)]
     elif alias == 'duplicate':
         replies[-1] = [replies[-1], dict(replies[-1], secKey='T'*16)]
     elif alias:
@@ -248,7 +253,7 @@ def test_sdk_uses_assigned_lookup_origin_only(tmp_path, alias):
           patch('tuya_mobile.password_client._rsa_encrypt_password', return_value='fixture'),
           patch('tuya_mobile.client._decrypt', side_effect=replies)):
         asyncio.run(run())
-    expected = [EU, EU] if alias == 'userId' else [EU, EU, assigned + '/api.json']
+    expected = [EU, EU] if alias in ('userId', 'multiple_logins') else [EU, EU, assigned + '/api.json']
     assert [c.args[0] for c in http.post.call_args_list] == expected
     assert all(c.kwargs['allow_redirects'] is False for c in http.post.call_args_list)
 
