@@ -1,13 +1,14 @@
 """One-shot provisioning through the HA options manager, with synthetic I/O."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from test_cloud_options import MAC, PROJECT, confirm, options, prepare
+from test_cloud_options import MAC, PROJECT, confirm, options as cloud_options, prepare
 from test_readiness import snapshot
 
 LOGIN = dict(entry_id='account', email='fixture@example.invalid', password='fixture-password', country_code='49')
@@ -15,6 +16,15 @@ PAIR = dict(device_id='offline', uuid='synthetic-uuid06', product_id='0w6ulw3t',
             local_key='sample-key-12345', sec_key='S' * 16)
 CLIENT = 'tuya_mobile.TuyaPasswordClient.for_application'
 EU = 'https://a1.tuyaeu.com/api.json'
+UID = 'synthetic-mobile-user'
+
+
+@asynccontextmanager
+async def options(path):
+    async with cloud_options(path) as s:
+        for entry in s.accounts:
+            entry.data = {'token_info': {'uid': UID if entry.entry_id == 'account' else 'other-user'}}
+        yield s
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +49,7 @@ async def form(s, action='import', mac=MAC):
 
 
 def client(**changes):
-    return NS(login_with_password=AsyncMock(),
+    return NS(login_with_password=AsyncMock(return_value=NS(uid=UID)),
               get_device_credentials=AsyncMock(return_value=NS(**dict(PAIR, **changes))))
 
 
@@ -74,6 +84,7 @@ def test_import_reload_recheck_remove(tmp_path, caplog):
             for value in (LOGIN['email'], LOGIN['password'], PAIR['local_key'], PAIR['sec_key']):
                 assert value not in str((out, status, s.entry.options, caplog.text))
             assert LOGIN['password'] not in str(s.entry.data) and LOGIN['email'] not in str(s.entry.data)
+            assert UID not in str(s.entry.data)
             selected = s.accounts[-1]
             selected.runtime_data = deepcopy(selected.runtime_data)
             device = selected.runtime_data.manager.device_map['offline']
@@ -204,7 +215,8 @@ def test_no_token_retry():
     assert http.post.call_count == 1
 
 
-def test_sdk_uses_assigned_lookup_origin_only():
+@pytest.mark.parametrize('alias', [None, 'deviceId', 'local_key', 'sec_key', 'product_id', 'duplicate', 'userId'])
+def test_sdk_uses_assigned_lookup_origin_only(tmp_path, alias):
     """Drive the installed SDK using synthetic responses at the HTTP boundary."""
     from custom_components.tuya_ble_lock import provisioning
 
@@ -213,13 +225,176 @@ def test_sdk_uses_assigned_lookup_origin_only():
     response.json = AsyncMock(return_value={'result': 'fixture'})
     assigned = 'https://assigned.lifeaiot.com'
     replies = [dict(publicKey='fixture', exponent='fixture', token='fixture'),
-               dict(sid='fixture', uid='fixture', ecode='fixture', domain={'mobileApiUrl': assigned}),
+               dict(sid='fixture', uid=UID, ecode='fixture', domain={'mobileApiUrl': assigned}),
                dict(devId='offline', productId=PAIR['product_id'], uuid=PAIR['uuid'],
                     localKey=PAIR['local_key'], secKey=PAIR['sec_key'])]
+    if alias == 'userId':
+        replies[1]['userId'] = 'other-user'
+    elif alias == 'duplicate':
+        replies[-1] = [replies[-1], dict(replies[-1], secKey='T'*16)]
+    elif alias:
+        replies[-1][alias] = 'T'*16
+
+    async def run():
+        async with options(tmp_path) as s:
+            out = await s.ce.options.async_configure(await form(s), LOGIN.copy())
+            if alias:
+                assert out['type'] == 'abort' and 'ble_bindings' not in s.entry.data
+            else:
+                assert out['type'] == 'create_entry'
+                assert all(s.entry.data['ble_bindings'][MAC][k] == v for k, v in PAIR.items())
+
     with (patch.object(provisioning, 'async_get_clientsession', return_value=http),
           patch('tuya_mobile.password_client._rsa_encrypt_password', return_value='fixture'),
           patch('tuya_mobile.client._decrypt', side_effect=replies)):
-        result = asyncio.run(provisioning.async_fetch_pair(None, LOGIN['email'], LOGIN['password'], '49', 'offline'))
-    assert result == PAIR
-    assert [c.args[0] for c in http.post.call_args_list] == [EU, EU, assigned + '/api.json']
+        asyncio.run(run())
+    expected = [EU, EU] if alias == 'userId' else [EU, EU, assigned + '/api.json']
+    assert [c.args[0] for c in http.post.call_args_list] == expected
     assert all(c.kwargs['allow_redirects'] is False for c in http.post.call_args_list)
+
+
+@pytest.mark.parametrize('issue', ['wrong', 'missing', 'blank', 'official_missing', 'changed', 'shared'])
+def test_uid_required_before_lookup(tmp_path, issue):
+    async def run():
+        async with options(tmp_path) as s:
+            fid = await form(s)
+            mobile = client()
+            if issue == 'official_missing':
+                s.accounts[-1].data.clear()
+
+            async def login(*args):
+                if issue == 'changed':
+                    s.accounts[-1].data['token_info']['uid'] = 'other-user'
+                return NS(uid={'wrong': UID + ' ', 'missing': None, 'blank': ' '}.get(issue, UID))
+
+            mobile.login_with_password.side_effect = login
+            with patch(CLIENT, return_value=mobile):
+                data = dict(LOGIN, entry_id='other') if issue == 'shared' else LOGIN.copy()
+                out = await s.ce.options.async_configure(fid, data)
+            mobile.get_device_credentials.assert_not_called()
+            assert out['type'] == 'abort' and 'ble_bindings' not in s.entry.data
+    asyncio.run(run())
+
+
+def test_no_import_without_official_uid_or_over_existing_pair(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            flow = s.ce.options
+            with patch.dict(s.accounts[-1].data, {}, clear=True):
+                fid = await form(s)
+                assert 'account' not in flow._progress[fid].cur_step['data_schema'].schema['entry_id'].container
+                flow.async_abort(fid)
+            with patch(CLIENT, return_value=client()):
+                await flow.async_configure(await form(s), LOGIN.copy())
+            fid = (await flow.async_init(s.entry.entry_id))['flow_id']
+            settings = await flow.async_configure(fid, {'mac': MAC})
+            assert 'import' not in settings['data_schema'].schema['ble_action'].container
+            flow.async_abort(fid)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', [False, RuntimeError(LOGIN['password'])])
+def test_interrupted_reload_requires_removal_and_rejects_stale_form(tmp_path, caplog, failure):
+    async def run():
+        async with options(tmp_path) as s:
+            session = s.entry.runtime_data.coordinators[MAC]._session
+            flow = s.ce.options
+            stale = await form(s)
+            with (patch(CLIENT, return_value=client()),
+                  patch.object(s.ce, 'async_reload', return_value=False, side_effect=failure or None)):
+                out = await flow.async_configure(await form(s), LOGIN.copy())
+            assert out['reason'] == 'ble_reload' and LOGIN['password'] not in caplog.text
+            assert session.requires_v2 and not session.authenticated
+            with patch(CLIENT, return_value=client(sec_key='X'*16)) as factory:
+                assert (await flow.async_configure(stale, LOGIN.copy()))['reason'] == 'changed'
+                fid = (await flow.async_init(s.entry.entry_id))['flow_id']
+                settings = await flow.async_configure(fid, {'mac': MAC})
+                assert set(settings['data_schema'].schema['ble_action'].container) == {'none', 'remove'}
+                assert (await flow._progress[fid].async_step_ble_import(LOGIN.copy()))['reason'] == 'changed'
+                flow.async_abort(fid)
+                factory.assert_not_called()
+            assert s.entry.data['ble_bindings'][MAC]['sec_key'] == PAIR['sec_key']
+    asyncio.run(run())
+
+
+def test_concurrent_import_first_commit_wins(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            first, second = await form(s), await form(s)
+            slow, fast = client(sec_key='X'*16), client()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def lookup(*args):
+                entered.set()
+                await release.wait()
+                return slow.get_device_credentials.return_value
+
+            slow.get_device_credentials.side_effect = lookup
+            with (patch(CLIENT, side_effect=[slow, fast]), patch.object(s.ce, 'async_reload', return_value=False)):
+                task = asyncio.create_task(s.ce.options.async_configure(first, LOGIN.copy()))
+                await asyncio.wait_for(entered.wait(), 2)
+                assert (await s.ce.options.async_configure(second, LOGIN.copy()))['reason'] == 'ble_reload'
+                release.set()
+                assert (await task)['reason'] == 'changed'
+            assert s.entry.data['ble_bindings'][MAC]['sec_key'] == PAIR['sec_key']
+    asyncio.run(run())
+
+
+def test_stale_import_after_remove_with_failed_reloads(tmp_path):
+    async def run():
+        async with options(tmp_path) as s:
+            flow = s.ce.options
+            stale = await form(s)
+            with (patch(CLIENT, return_value=client()) as factory,
+                  patch.object(s.ce, 'async_reload', return_value=False)):
+                assert (await flow.async_configure(await form(s), LOGIN.copy()))['reason'] == 'ble_reload'
+                assert (await flow.async_configure(await form(s, 'remove'), {}))['reason'] == 'ble_reload'
+                assert (await flow.async_configure(stale, LOGIN.copy()))['reason'] == 'changed'
+                factory.assert_called_once()
+            assert 'ble_bindings' not in s.entry.data
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('change', ['account', 'material', 'during_exchange'])
+def test_acknowledged_binding_cannot_be_swapped(tmp_path, change):
+    from custom_components.tuya_ble_lock import ble_session as ble
+    from custom_components.tuya_ble_lock.capabilities import account_stamp
+    from test_bound_session import INFO, Transport
+
+    async def run():
+        async with options(tmp_path) as s:
+            with patch(CLIENT, return_value=client()):
+                await s.ce.options.async_configure(await form(s), LOGIN.copy())
+            session = s.entry.runtime_data.coordinators[MAC]._session
+            session.set_ble_device(NS(address=MAC))
+            transport = Transport()
+            transport.address = MAC
+            row = s.entry.data['ble_bindings'][MAC]
+
+            def swap():
+                if change == 'material':
+                    row['sec_key'] = 'T'*16
+                else:
+                    row.update(entry_id='other', account_stamp=account_stamp(s.accounts[0]))
+                assert session._v2_material()
+
+            async def exchange(*args):
+                if change == 'during_exchange':
+                    swap()
+                return INFO
+
+            with (patch.object(ble, 'establish_connection', transport.connect),
+                  patch.object(session, '_monitor_exchange', side_effect=exchange) as calls):
+                if change == 'during_exchange':
+                    assert not await session.async_connect_single_attempt()
+                    assert calls.await_count == 1
+                else:
+                    assert await session.async_connect_single_attempt() and session.authenticated
+                    swap()
+                    assert not session.authenticated
+                    with patch.object(session, '_reconnect_once', return_value=False) as reconnect:
+                        assert not await session.async_connect_single_attempt()
+                        reconnect.assert_awaited_once()
+                await session.async_disconnect()
+                assert session._v2_fingerprint is None and not session.authenticated
+    asyncio.run(run())

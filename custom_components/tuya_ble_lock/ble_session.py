@@ -104,6 +104,8 @@ class TuyaBLELockSession:
         self._hub_entry = hub_entry
         self.provisioned = monitor_only and self._address in self._ble_bindings
         self._requires_v2 = self.provisioned
+        self._v2_fingerprint: bytes | None = None
+        self._binding_retired = False
         self._login_flag = SEC_LOGIN_KEY
         self._session_flag = SEC_SESSION_KEY
         self._pending_monitor_io: asyncio.Task | None = None
@@ -145,6 +147,8 @@ class TuyaBLELockSession:
 
     @property
     def missing_v2_account(self) -> bool:
+        if self._binding_retired:
+            return True
         if self.provisioned:
             row = self._ble_bindings.get(self._address)
             return not isinstance(row, dict) or not row.get('entry_id')
@@ -168,6 +172,27 @@ class TuyaBLELockSession:
         if device_id != self._record.get('device_id'):
             return None
         return v2_material(entries, self._record, self._address, self._profile)
+
+    def _binding_fingerprint(self, material):
+        # The registration snapshot is fixed for this session. A legacy device
+        # can switch official accounts while retaining identical key material.
+        row = self._ble_bindings.get(self._address) if self.provisioned else self._record
+        identity = (self._address, self._device_uuid, self._virtual_id,
+                    row.get('entry_id') if self.provisioned else row.get('tuya_entry_id'),
+                    row.get('account_stamp'))
+        return hashlib.sha256(repr(identity).encode() + material).digest()
+
+    def _same_v2_binding(self):
+        material = self._v2_material()
+        return material is not None and self._v2_fingerprint == self._binding_fingerprint(material)
+
+    def invalidate_binding(self):
+        """Retire the old session before reload, even if reload is interrupted."""
+        self._binding_retired = True
+        self._requires_v2 = True
+        self._invalidate_monitor()
+        if self._pending_monitor_io is not None:
+            self._pending_monitor_io.cancel()
 
     def observe_fd50(self, data: bytes) -> bool:
         """Latch bound v4 with V2 enabled; return whether an idle link needs closing."""
@@ -299,7 +324,7 @@ class TuyaBLELockSession:
                                        or not self._client.is_connected):
                 raise ConnectionError
             if self._monitor_only and self._requires_v2:
-                if sec_flag not in (SEC_V2_LOGIN, SEC_V2_SESSION) or not material or self._v2_material() != material:
+                if sec_flag not in (SEC_V2_LOGIN, SEC_V2_SESSION) or not material or not self._same_v2_binding():
                     raise PermissionError
             await self._client.write_gatt_char(self._write_uuid, w, response=False)
             if self._monitor_only and asyncio.current_task().cancelling():
@@ -427,7 +452,7 @@ class TuyaBLELockSession:
         """True only for a live, acknowledged monitor connection."""
         return bool(self._monitor_only and self.is_connected and self._client
                     and (not self._requires_v2 or self._session_flag == SEC_V2_SESSION)
-                    and (not self.provisioned or self._v2_material() is not None)
+                    and (not self._requires_v2 or self._same_v2_binding())
                     and self._client.is_connected and self._session_key
                     and self._capabilities.allows('ble', 'read'))
 
@@ -466,6 +491,7 @@ class TuyaBLELockSession:
 
     def _invalidate_monitor(self) -> None:
         self._generation += 1
+        self._v2_fingerprint = None
         self.is_connected = False
         self._session_key = None
         self._keys.pop(SEC_SESSION_KEY, None)
@@ -522,12 +548,13 @@ class TuyaBLELockSession:
                 if not material:
                     self.failure_stage = stage
                     return False
+                self._v2_fingerprint = self._binding_fingerprint(material)
                 self._keys[SEC_V2_LOGIN] = hashlib.md5(material).digest()
                 stage = 'connect'
 
             def check_binding():
                 nonlocal stage
-                if material and self._v2_material() != material:
+                if material and not self._same_v2_binding():
                     stage = 'security v2 credentials'
                     raise PermissionError
 

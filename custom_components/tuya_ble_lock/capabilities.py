@@ -21,9 +21,17 @@ def security_keys(device):
     return [getattr(device, name, None) for name in ('sec_key', 'secKey', 'security_key', 'securityKey')]
 
 
+def official_uid(entry):
+    info = getattr(entry, 'data', {}).get('token_info')
+    uid = info.get('uid') if isinstance(info, dict) else None
+    if not isinstance(uid, str) or not uid.strip():
+        raise ValueError('account')
+    return uid
+
+
 def account_stamp(entry):
     """Tuya can reauthorize a different UID under the same HA entry ID."""
-    uid = getattr(entry, 'data', {}).get('token_info', {}).get('uid')
+    uid = official_uid(entry)
     identity = (entry.entry_id, getattr(entry, 'unique_id', None), uid)
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
@@ -35,13 +43,14 @@ def imported_material(entries, devices, mac, row):
     account = row.get('entry_id')
     try:
         device_id = resolve_device_id(entries, devices, mac, account)
+        entry = next(e for e in entries if e.entry_id == account)
+        if row.get('account_stamp') != account_stamp(entry):
+            return None
     except ValueError:
         return None
-    entry = next(e for e in entries if e.entry_id == account)
     device = entry.runtime_data.manager.device_map[device_id]
     local, security = row.get('local_key'), row.get('sec_key')
-    if (row.get('account_stamp') != account_stamp(entry)
-            or row.get('device_id') != device_id or row.get('uuid') != device.uuid
+    if (row.get('device_id') != device_id or row.get('uuid') != device.uuid
             or row.get('product_id') != device.product_id or local != device.local_key
             or key_status(local) != 'Available' or key_status(security) != 'Available'
             or key_status(security, *security_keys(device)) != 'Available'):

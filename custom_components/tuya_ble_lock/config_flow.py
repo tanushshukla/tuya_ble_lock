@@ -21,7 +21,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from . import cloud_monitor as cloud
-from .capabilities import account_stamp, imported_material, key_status
+from .capabilities import account_stamp, imported_material, key_status, official_uid
 from .cloud_identity import resolve_device_id, verify_binding
 from .const import (
     DOMAIN,
@@ -413,7 +413,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             runtime = self._owner()
             coordinator = runtime.coordinators.get(self._mac)
             actions = {'none': 'Keep Bluetooth settings'}
-            if coordinator:
+            if coordinator and self._mac not in self._ble_bindings:
                 actions['import'] = 'Import Security V2 keys'
             if self._mac in self._ble_bindings:
                 actions['remove'] = 'Remove Security V2 keys'
@@ -448,7 +448,7 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
                 hashlib.sha256(target['local_key'].encode()).digest())
 
     async def async_step_ble_import(self, user_input=None):
-        if not self._current() or self._validation:
+        if not self._current() or self._validation or self._mac in self._ble_bindings:
             return self.async_abort(reason='changed')
         if user_input is None:
             self._targets = {}
@@ -471,14 +471,20 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
             }))
 
         account = user_input['entry_id']
+        target = self._targets.get(account)
+
+        def current_uid():
+            # Recheck after sign-in, before disclosing the device ID to the SDK.
+            if not self._current() or not target or target != self._ble_target(account):
+                raise ValueError('changed')
+            return official_uid(next(e for e in self._accounts() if e.entry_id == account))
+
         try:
-            target = self._targets.get(account)
-            if not target or target != self._ble_target(account):
-                return self.async_abort(reason='changed')
+            current_uid()
             self._watch(90)
             self._validation = asyncio.create_task(async_fetch_pair(
                 self.hass, user_input[CONF_EMAIL].strip(), user_input[CONF_PASSWORD],
-                user_input['country_code'].strip(), target[0]))
+                user_input['country_code'].strip(), target[0], current_uid=current_uid))
             pair = await self._validation
             if not self._current() or target != self._ble_target(account):
                 return self.async_abort(reason='changed')
@@ -514,12 +520,25 @@ class CloudOptionsFlow(config_entries.OptionsFlow):
         rows = dict(data.pop('ble_bindings', {}))
         if row is None:
             del rows[self._mac]
+        elif self._mac in rows:
+            return self.async_abort(reason='changed')
         else:
             rows[self._mac] = row
         if rows:
             data['ble_bindings'] = rows
         self.hass.config_entries.async_update_entry(entry, data=data)
-        if not await self.hass.config_entries.async_reload(entry.entry_id):
+        # An import followed by removal can restore the original stamp if both
+        # reloads fail. Advance the shared Configure revision on every commit.
+        runtime = self._owner()
+        runtime.cloud_revision += 1
+        coordinator = runtime.coordinators.get(self._mac)
+        if coordinator:
+            coordinator._session.invalidate_binding()
+        try:
+            loaded = await self.hass.config_entries.async_reload(entry.entry_id)
+        except Exception:
+            loaded = False
+        if not loaded:
             return self.async_abort(reason='ble_reload')
         return self.async_create_entry(title='', data=dict(entry.options))
 
