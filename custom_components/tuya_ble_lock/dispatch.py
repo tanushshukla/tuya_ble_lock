@@ -44,6 +44,16 @@ class Dispatcher:
         return self._route(action, self.binding()) is not None
 
     async def async_request(self, action: str, *, authorize=None) -> str:
+        def select():
+            binding = self.binding()
+            if not binding or authorize(binding) is not True:
+                return None
+            return self._route(action, binding)
+
+        return await self._async_guarded(select, lambda route: route.async_control(action), authorize)
+
+    async def _async_guarded(self, select, send, authorize, *, readback=None) -> str:
+        """Select an authorized route under the operation lock; send once and verify in place."""
         c = self._coordinator
         outcome = 'rejected'
         try:
@@ -58,33 +68,37 @@ class Dispatcher:
                 return outcome
             try:
                 try:
-                    binding = self.binding()
-                    if not binding or authorize(binding) is not True:
-                        return outcome
-                    selected = self._route(action, binding)
+                    selected = select()
                 except Exception:
                     return outcome
                 if selected is None:
                     return outcome
                 route, generation = selected
                 local = route is c._session
+
+                def continuous():
+                    if loop.time() >= deadline or _generation(route) != generation:
+                        return False
+                    if local:
+                        if route is not c._session or not route.is_connected or not route.authenticated:
+                            return False
+                    elif route is not c._entry.runtime_data.sharing.get(c.mac) or not route.available:
+                        return False
+                    return authorize(self.binding()) is True
+
                 outcome = 'uncertain'
                 try:
                     # Adapters must propagate cancellation and never retry a handoff.
                     loop = asyncio.get_running_loop()
                     deadline = loop.time() + ACK_TIMEOUT_S
                     async with asyncio.timeout_at(deadline):
-                        acknowledged = await route.async_control(action)
-                    # A late response cannot establish success after a lost session.
-                    if loop.time() >= deadline or _generation(route) != generation:
-                        return outcome
-                    if local:
-                        if route is not c._session or not route.is_connected or not route.authenticated:
+                        acknowledged = await send(route)
+                        if not continuous():
                             return outcome
-                    elif route is not c._entry.runtime_data.sharing.get(c.mac) or not route.available:
-                        return outcome
-                    if authorize(self.binding()) is not True:
-                        return outcome
+                        if acknowledged is True and readback is not None:
+                            verified = await readback(route)
+                            if not continuous() or verified is not True:
+                                return outcome
                 except Exception:
                     # No retry, alternate route, or disclosure of transport details.
                     return outcome
