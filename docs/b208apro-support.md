@@ -21,7 +21,7 @@ address. A conflicting decoded UUID or duplicate address, ID or UUID prevents
 enrollment. An advertisement cannot establish control authority.
 
 The hub keeps the selected Tuya entry ID, device ID, category and address with
-the existing monitor fields. The full local key is discarded. Legacy devices
+the existing monitor fields. Initial registration discards the full local key. Legacy devices
 keep their existing BLE setup without waiting for Tuya. Missing or changed
 bindings require owner confirmation before any future write. No account is
 chosen automatically. Reauthentication can replace account data under the same
@@ -34,7 +34,8 @@ Security V2 enabled, the monitor stops classic BLE work for that session.
 `security v2 required` can indicate an interrupted classic exchange. Subsequent
 connections use experimental V2 authentication only, with no classic fallback.
 Advertising V2 support alone does not trigger this guard. Reloading the entry
-starts a new session and checks the available advertisement again.
+starts a new session and checks the available advertisement again. A saved
+Bluetooth binding requires V2 even before the first advertisement arrives.
 
 The monitor waits up to six seconds for notification subscription. On timeout,
 it reports `subscribe`, invalidates the session and skips retries. It then
@@ -56,10 +57,39 @@ to Bluetooth. Without either selection, the check skips account lookup.
 means the selected account cache lacks that key; **Not checked** means there
 was insufficient information to assess it. **Available** describes the format
 of cached material. Only a live authenticated session establishes BLE contact.
-Legacy registrations cannot attempt V2 authentication, even when a cloud
-account shows both keys. With an explicit Bluetooth account selection and
+Legacy registrations need an explicit Bluetooth binding to attempt V2
+authentication. With an explicit Bluetooth account selection and
 both keys available, authentication remains unverified until the lock replies
 and the monitor validates the exchange.
+
+## Optional Smart Life key import
+
+Use this option if the official Tuya account lacks the additional Security V2
+key. Keep the lock paired with Smart Life. The import uses the community
+`tuya-mobile` client and starts at Tuya's EU endpoint. Smart Life can assign
+a different service host for the device lookup. Compatibility with other
+account regions and sign-in challenges is unverified.
+
+1. Back up Home Assistant and open it over trusted HTTPS. Check that the
+   official Tuya integration is loaded and lists the registered lock.
+2. Open **Configure** on the Tuya BLE Lock hub, select the lock by address
+   and choose the Bluetooth key import. Select the official account explicitly,
+   including for an older registration with cloud reports enabled.
+3. Enter the Smart Life email, password and country calling code. The integration
+   checks the device ID, product, UUID and full local key against the official
+   account and registration before saving. If validation fails, check the
+   account and registration before retrying. Never post raw responses.
+4. After the hub reloads, reopen **Configure** to check availability. Check
+   Bluetooth transport and last contact separately. Import alone establishes
+   neither a live connection nor permission to operate the handle.
+
+The hub config entry stores the account reference and both device keys for
+the selected lock. The integration does not save the Smart Life password or
+mobile session. Treat config storage and backups as secrets. To remove the
+imported pair, select that lock in **Configure** and choose Bluetooth key
+removal. This leaves the registration, Smart Life pairing, other locks and
+cloud settings intact. Older backups can still contain the keys, and restoring
+one can restore a binding. A hub reload briefly interrupts all its locks.
 
 ## Optional EU cloud monitoring
 
@@ -166,11 +196,11 @@ session object's lifetime and retires an existing classic connection. With no
 explicit account selection or no matching credential pair, the failure stage
 is `security v2 credentials`. Refresh cannot provision credentials.
 
-With a matching selected account, the experimental path uses the two keys from
-the same runtime device following [TuyaOpen](https://github.com/tuya/TuyaOpen/blob/cd3b764643ba2b3f797dec8b4629b083cc081da1/src/tuya_cloud_service/ble/ble_cryption.c#L62-L78).
+The experimental path uses a matching pair from the selected account's device
+or a validated private import, following [TuyaOpen](https://github.com/tuya/TuyaOpen/blob/cd3b764643ba2b3f797dec8b4629b083cc081da1/src/tuya_cloud_service/ble/ble_cryption.c#L62-L78).
 It requires a bound device-info response and correlated, single-byte already-bound
 reply (2) under the V2 session flag. See the [reference firmware](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_data_handler.c#L1088-L1093).
-No new credentials are persisted. Synthetic transports demonstrate the expected
+Synthetic transports demonstrate the expected
 exchange and filtering only. In the pilot, both the official Tuya device cache
 and the [Sharing SDK](https://github.com/tuya/tuya-device-sharing-sdk) individual
 device-detail response lacked a nonempty `sec_key`, `secKey`, `security_key` or
