@@ -80,6 +80,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._monitor = profile.get('monitor_only', False)
         self._expiry_timer: asyncio.TimerHandle | None = None
         if self._monitor:
+            self._persistence_lock = asyncio.Lock()
             self.dispatcher = Dispatcher(self)
             # No verified lifetime or decoder for physical B208APRO state.
             self.evidence = Evidence(mac)
@@ -87,6 +88,10 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             diagnostics = {
                 **dict.fromkeys(CURRENT_FIELDS),
                 'ble_transport': 'disconnected',
+                'ble_motor_report': None,
+                'ble_motor_received': None,
+                'ble_battery_percent': None,
+                'ble_battery_received': None,
                 'tuya_transport': 'unavailable',
                 'failure_stage': None,
                 'last_contact': None,
@@ -222,10 +227,18 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     value = parse_dp_value(raw, key)
                     if value is not None:
                         latest[key] = value
+            changed = False
             for key, value in latest.items():
-                self._accept_observation(Observation(
+                # Local receipt is independent of event-time reconciliation.
+                self.state[f'ble_{key}'] = value
+                receipt = 'ble_motor_received' if key == 'motor_report' else 'ble_battery_received'
+                self.state[receipt] = received
+                changed |= self.evidence.accept(Observation(
                     self._mac, 'ble', key, value, None, received,
                 ))
+            if latest:
+                self._sync_reports()
+                self._publish_transport(contact=changed)
             return
         _LOGGER.debug("Processing %d DPs", len(dps))
         state_map = self._profile.get("state_map", {})
@@ -268,7 +281,12 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         """Start background task that processes incoming BLE notifications."""
         if self._listener_task and not self._listener_task.done():
             return
-        self._listener_task = self.hass.async_create_task(self._notification_listener())
+        if self._monitor:
+            self._listener_task = self._entry.async_create_background_task(
+                self.hass, self._notification_listener(), 'tuya_ble_lock_listener',
+            )
+        else:
+            self._listener_task = self.hass.async_create_task(self._notification_listener())
 
     async def _notification_listener(self) -> None:
         """Periodically drain notification buffer while BLE is connected.
@@ -335,14 +353,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         """Drain in-flight work before the final disconnect, once per entry."""
         self._stopping = True
         self._persistent_connection = False
-        if self._keepalive_task and not self._keepalive_task.done():
-            self._keepalive_task.cancel()
         if self._idle_timer is not None:
             self._idle_timer.cancel()
         if self._expiry_timer:
             self._expiry_timer.cancel()
-        if self._listener_task and not self._listener_task.done():
-            self._listener_task.cancel()
+        await self._stop_background_tasks()
 
         async with self._op_lock:
             if self._closed:
@@ -351,8 +366,38 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             await self._session.async_disconnect()
             self._closed = True
 
+    async def _stop_background_tasks(self) -> None:
+        tasks = [task for task in (self._keepalive_task, self._listener_task)
+                 if task and not task.done() and task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def async_set_persistent_connection(self, enabled: bool) -> None:
         """Enable or disable persistent BLE connection."""
+        if self._monitor:
+            async with self._persistence_lock:
+                if self._stopping:
+                    return
+                enabled = enabled and self._session.can_persist
+                if enabled == self._persistent_connection:
+                    return
+                self._persistent_connection = enabled
+                if enabled:
+                    if self._idle_timer:
+                        self._idle_timer.cancel()
+                        self._idle_timer = None
+                    if self._session.is_connected:
+                        self._start_listener()
+                    self._start_keepalive()
+                else:
+                    await self._stop_background_tasks()
+                    async with self._op_lock:
+                        if not self._stopping:
+                            await self._session.async_disconnect()
+                            self._publish_transport()
+            return
         if self._stopping:
             return
         self._persistent_connection = enabled
@@ -390,17 +435,24 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("Persistent connection keepalive started")
         try:
             while self._persistent_connection and not self._stopping:
+                if self._monitor and not self._session.can_persist:
+                    await self.async_set_persistent_connection(False)
+                    return
                 if not self._session.is_connected:
                     _LOGGER.debug("Persistent connection: reconnecting")
                     async with self._op_lock:
                         try:
                             await self._async_ensure_connected()
-                            await self._fetch_status()
+                            if not self._monitor:
+                                await self._fetch_status()
                             self._start_listener()
                             backoff = 60  # reset on success
                         except Exception as exc:
                             _LOGGER.debug("Persistent reconnect failed: %s", type(exc).__name__)
                             backoff = min(backoff * 2, 600)  # max 10min
+                elif self._monitor:
+                    self._start_listener()
+                    backoff = 60
                 # Add jitter to prevent thundering herd with multiple devices
                 jitter = random.uniform(0.8, 1.2)
                 await asyncio.sleep(backoff * jitter)

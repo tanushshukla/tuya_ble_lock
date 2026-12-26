@@ -199,9 +199,10 @@ class B208Tests(unittest.TestCase):
                 "async_setup_entry",
                 TuyaBLEBatterySensor=lambda *_: "battery",
                 MotorReport=lambda *_: "motor",
+                TuyaBLEPersistentConnectionSwitch=lambda *_: "persistent",
             )
             asyncio.run(setup(None, entry, added.extend))
-        self.assertEqual(added, ["battery", "motor"])
+        self.assertEqual(added, ["battery", "motor", "persistent"])
 
     def test_no_status_writes(self):
         from unittest.mock import AsyncMock, Mock

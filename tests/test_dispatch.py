@@ -56,6 +56,7 @@ def monitor(mac=MAC):
     hass = NS(loop=loop, bus=Mock(), async_create_task=loop.create_task)
     ble, cloud = Route('ble'), Route('tuya')
     entry = NS(async_on_unload=Mock(), pref_disable_polling=True,
+               async_create_background_task=lambda hass, coro, name: loop.create_task(coro),
                runtime_data=NS(sharing={mac: cloud}))
     c = TuyaBLELockCoordinator(hass, entry, mac, 'fixture', {'product_id': '0w6ulw3t'},
                                None, ble, _load_profile_sync('0w6ulw3t'))

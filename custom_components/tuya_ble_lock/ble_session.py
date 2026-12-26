@@ -695,6 +695,11 @@ class TuyaBLELockSession:
                 raise ValueError
             return frame.data
 
+    @property
+    def can_persist(self) -> bool:
+        """Require a current imported binding, even before discovery."""
+        return self.provisioned and self._matches_monitor_record() and self._v2_material() is not None
+
     def _matches_monitor_record(self) -> bool:
         """Allow older passive records without account metadata, never conflicts."""
         device_id = self._record.get('device_id')

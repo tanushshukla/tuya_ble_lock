@@ -109,8 +109,10 @@ class MonitorDiagnostic(TuyaBLELockEntity, SensorEntity):
         super().__init__(coordinator, entry)
         self._attr_unique_id = f'{self._mac}_{key}'
         self._attr_translation_key = key
-        if key in ('last_contact', 'cloud_last_sync') or key.endswith('_time'):
+        if key in ('last_contact', 'cloud_last_sync') or key.endswith(('_time', '_received')):
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
+        elif key == 'ble_battery_percent':
+            self._attr_native_unit_of_measurement = PERCENTAGE
 
     @property
     def native_value(self):

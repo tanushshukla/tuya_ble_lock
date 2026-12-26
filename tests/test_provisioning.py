@@ -53,6 +53,47 @@ def client(**changes):
               get_device_credentials=AsyncMock(return_value=NS(**dict(PAIR, **changes))))
 
 
+def test_monitor_persistence(tmp_path):
+    from homeassistant.helpers import entity_registry as er
+    from custom_components.tuya_ble_lock.switch import TuyaBLEPersistentConnectionSwitch
+
+    async def run():
+        async with options(tmp_path) as s:
+            key = 'ble_persistent_connection'
+            registry = er.async_get(s.hass)
+            entity = registry.async_get_entity_id('switch', 'tuya_ble_lock', f'{MAC}_{key}')
+            assert entity and registry.async_get(entity).translation_key == key
+            assert s.hass.states.get(entity).state == 'off'
+
+            async def toggle(action):
+                await s.hass.services.async_call('switch', action, {'entity_id': entity}, blocking=True)
+
+            await toggle('turn_on')
+            assert s.hass.states.get(entity).state == 'off'
+            with patch(CLIENT, return_value=client()):
+                await s.ce.options.async_configure(await form(s), LOGIN.copy())
+            c = s.entry.runtime_data.coordinators[MAC]
+            assert not c.persistent_connection
+            c._session.is_connected = True
+            await toggle('turn_on')
+            listener, loop = c._listener_task, c._keepalive_task
+            assert listener and loop and s.hass.states.get(entity).state == 'on'
+            await toggle('turn_on')
+            assert (listener, loop) == (c._listener_task, c._keepalive_task)
+            await toggle('turn_off')
+            assert listener.done() and loop.done() and not c._session.is_connected
+            with patch.object(TuyaBLEPersistentConnectionSwitch, 'async_get_last_state', return_value=NS(state='on')):
+                await s.ce.async_reload(s.entry.entry_id)
+                c = s.entry.runtime_data.coordinators[MAC]
+                assert c.persistent_connection
+                loop = c._keepalive_task
+                with patch.dict(s.entry.data['ble_bindings'][MAC], sec_key=None):
+                    await s.ce.async_reload(s.entry.entry_id)
+                    assert loop.done() and not s.entry.runtime_data.coordinators[MAC].persistent_connection
+            assert not s.writes
+    asyncio.run(run())
+
+
 def test_import_reload_recheck_remove(tmp_path, caplog):
     async def run():
         async with options(tmp_path) as s:

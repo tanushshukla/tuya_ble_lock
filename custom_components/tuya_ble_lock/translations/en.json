@@ -113,6 +113,10 @@
       "door": { "name": "Door position" },
       "last_contact": { "name": "Last authenticated BLE contact" },
       "ble_transport": { "name": "BLE session" },
+      "ble_motor_report": { "name": "Last BLE motor report (raw)" },
+      "ble_motor_received": { "name": "BLE motor report received" },
+      "ble_battery_percent": { "name": "Last BLE battery report" },
+      "ble_battery_received": { "name": "BLE battery report received" },
       "tuya_transport": { "name": "Tuya reporting" },
       "failure_stage": { "name": "BLE failure stage" },
       "command_outcome": { "name": "Last command outcome" },
@@ -124,6 +128,7 @@
       "auth_key": { "name": "Auth key" }
     },
     "switch": {
+      "ble_persistent_connection": { "name": "Persistent connection (occupies BLE and may delay phone access)" },
       "auto_lock": { "name": "Auto-lock" },
       "double_lock": { "name": "Double lock" },
       "persistent_connection": { "name": "Persistent connection" }

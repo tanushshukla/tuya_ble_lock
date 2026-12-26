@@ -14,11 +14,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
     data: TuyaBLELockData = entry.runtime_data
     entities = []
     for mac, coordinator in data.coordinators.items():
+        entities.append(TuyaBLEPersistentConnectionSwitch(coordinator, entry))
         if coordinator.profile.get('monitor_only'):
             continue
         profile = coordinator.profile or {}
         entities_cfg = profile.get("entities", {})
-        entities.append(TuyaBLEPersistentConnectionSwitch(coordinator, entry))
         if "double_lock_switch" in entities_cfg:
             entities.append(TuyaBLEDoubleLockSwitch(coordinator, entry))
         if "passage_mode_switch" in entities_cfg:
@@ -102,13 +102,17 @@ class TuyaBLEPassageModeSwitch(TuyaBLELockEntity, SwitchEntity, RestoreEntity):
 class TuyaBLEPersistentConnectionSwitch(TuyaBLELockEntity, SwitchEntity, RestoreEntity):
     """Keep BLE connection alive instead of disconnecting after idle timeout."""
 
-    _attr_name = "Persistent connection"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:bluetooth-connect"
 
-    @property
-    def unique_id(self):
-        return f"{self._mac}_persistent_connection"
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator, entry)
+        if coordinator.profile.get('monitor_only'):
+            self._attr_translation_key = 'ble_persistent_connection'
+            self._attr_unique_id = f'{self._mac}_ble_persistent_connection'
+        else:
+            self._attr_name = 'Persistent connection'
+            self._attr_unique_id = f'{self._mac}_persistent_connection'
 
     @property
     def is_on(self) -> bool:

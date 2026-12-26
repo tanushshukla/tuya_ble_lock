@@ -123,7 +123,8 @@ def test_duplicate_wrong_target_and_invalid_reports():
 def monitor():
     loop = asyncio.get_running_loop()
     hass = NS(loop=loop, bus=Mock(), async_create_task=loop.create_task)
-    entry = NS(async_on_unload=Mock(), pref_disable_polling=True)
+    entry = NS(async_on_unload=Mock(), pref_disable_polling=True,
+               async_create_background_task=lambda hass, coro, name: loop.create_task(coro))
     session = NS(authenticated=False, is_connected=False, failure_stage='device info',
                  set_dp_report_callback=Mock(), async_connect_single_attempt=AsyncMock(return_value=False),
                  async_disconnect=AsyncMock(), _collect=AsyncMock(return_value=[]),
@@ -183,14 +184,16 @@ def test_ble_contact_when_cloud_masks_local_change(samples, visible):
             frame = [{'id': 8, 'raw': bytes([value])}]
             c._process_dp_reports(frame)
             assert c.state['last_contact'] == stamp
-            assert len(updates) == index
+            assert len(updates) == 2 * index - 1
             assert updates[-1]['last_contact'] == stamp
             assert updates[-1]['battery_percent'] == visible
             assert updates[-1]['battery_report_time'] == (now if visible is not None else None)
             clock.now.return_value = stamp + timedelta(seconds=1)
             c._process_dp_reports(frame)
             assert c.state['last_contact'] == stamp
-            assert len(updates) == index
+            assert len(updates) == 2 * index
+            assert updates[-1]['ble_battery_received'] == stamp + timedelta(seconds=1)
+            assert updates[-1]['ble_battery_percent'] == value
         c.clear_cloud_reports()
         assert updates[-1]['battery_percent'] == samples[-1]
         assert updates[-1]['battery_report_time'] is None
@@ -265,6 +268,68 @@ def test_ordered_ble_batch_keeps_last_valid_sample_per_field():
         assert c.state['motor_report'] == 1
         assert c.state['battery_percent'] == 0
         assert c.evidence.locked(datetime.now(UTC)) is None
+        await c.async_shutdown()
+    asyncio.run(run())
+
+
+def test_monitor_reconnect_backoff_and_unload():
+    async def run():
+        c, session, _ = monitor()
+        session.can_persist = True
+        delays = []
+        ready = asyncio.Event()
+
+        async def wait(delay):
+            if delay != 2:
+                delays.append(delay)
+                if len(delays) < 4:
+                    return
+                ready.set()
+            await asyncio.Future()
+
+        async def connect():
+            session.authenticated = session.is_connected = len(delays) == 3
+            return session.is_connected
+
+        session.async_connect = AsyncMock(side_effect=connect)
+        with (patch('custom_components.tuya_ble_lock.coordinator.asyncio', wraps=asyncio) as aio,
+              patch('custom_components.tuya_ble_lock.coordinator.random.uniform', side_effect=[10, 1, 1, 1])):
+            aio.sleep = wait
+            await c.async_set_persistent_connection(True)
+            await asyncio.wait_for(ready.wait(), 1)
+            assert delays == [10, 120, 240, 60]
+            assert session.async_connect.await_count == 3 and not c._listener_task.done()
+            session._collect.assert_not_called()
+            await c.async_shutdown()
+            assert c._listener_task.done() and c._keepalive_task.done()
+            session.async_disconnect.assert_awaited_once()
+    asyncio.run(run())
+
+
+def test_ble_receipts_are_independent_and_repeat():
+    async def run():
+        c, session, _ = monitor()
+        push = session.set_dp_report_callback.call_args.args[0]
+        motor = {'id': 47, 'raw': b'\x00'}
+        push([motor])
+        c.accept_cloud_batch([report(1, field='motor_report', source='developer')])
+        assert c.state['ble_motor_received'] is c.state['ble_motor_report'] is None
+        session.authenticated = True
+        with patch('custom_components.tuya_ble_lock.coordinator.datetime') as clock:
+            clock.now.return_value = now
+            push([motor, {'id': 8, 'raw': b'\x64'}])
+            clock.now.return_value = now + ttl
+            push([motor, {'id': 8, 'raw': b'\x65'}])
+            clock.now.return_value = now + 2 * ttl
+            push([{'id': 47, 'raw': b'\x02'}])
+        session.authenticated = False
+        c._publish_transport()
+        c.clear_cloud_reports()
+        assert c.state['ble_motor_received'] == now + ttl
+        assert c.state['ble_motor_report'] == 0
+        assert c.state['ble_battery_received'] == now
+        assert c.state['ble_battery_percent'] == 100
+        assert c.state['motor_report_time'] is c.state['mechanism'] is None
         await c.async_shutdown()
     asyncio.run(run())
 
