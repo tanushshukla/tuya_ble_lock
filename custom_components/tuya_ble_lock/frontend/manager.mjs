@@ -181,7 +181,18 @@ function activity(card, lock, data) {
     }
   }
 }
-function locks(section, page, data, refresh, controls, command) {
+function availabilityText(result) {
+  const errors = {plan:'unsupported by subscription', malformed:'invalid response',
+    rate_limit:'rate limited', error:'request failed'};
+  const remote = {...errors, disabled:'disabled', with_password:'enabled with password',
+    without_password:'enabled without password', both:'enabled with and without password'};
+  const users = {...errors, empty:'empty', nonempty:'nonempty'};
+  const label = (map, key) => typeof key === 'string' && Object.hasOwn(map, key) ? map[key] : 'invalid response';
+  const cloud = ['online', 'offline'].includes(result.cloud) ? result.cloud : 'unknown';
+  return `Tuya cloud: ${cloud}. Remote unlocking: ${label(remote, result.remote)}. Device user list: ${label(users, result.users)}.`;
+}
+
+function locks(section, page, data, refresh, controls, command, check, availability) {
   section.append(el('p', {
     Locks:'Last reports only. Motor values do not establish door position or current security. Refresh requests a Bluetooth reading; a new report is not guaranteed.',
     Credentials:'Use Smart Life for enrollment and revocation. Device slots and access cannot be verified here. Local links describe intent only.',
@@ -226,6 +237,19 @@ function locks(section, page, data, refresh, controls, command) {
       card.append(el('p', `Intended members: ${names.map(m => memberLabel(data, m)).join(', ') || 'None'}`));
       deviceActions(card, lock, {read_credentials:'Read slots', enroll:'Enroll', revoke:'Revoke'});
     } else activity(card, lock, data);
+    if (page === 'Locks' || page === 'Credentials') {
+      card.append(el('p', 'Bluetooth reports cannot verify cloud permissions or credential slots. Existing fingerprints need no re-enrollment.'));
+      card.append(el('p', 'Tuya limits remote locking to all-in-one Wi-Fi locks. These Bluetooth models have no confirmed Lock route.'));
+      const inspect = button('Check Tuya availability', lock.can_check_availability === true && check ? () => check(lock.target) : null);
+      inspect.setAttribute('aria-label', `Check Tuya availability · ${lockLabel(data, lock)}`);
+      controls.set(`availability:${lock.target}`, inspect);
+      card.append(inspect);
+      if (!lock.can_check_availability) card.append(el('p', 'Requires an active, opted-in Developer monitor for this lock.'));
+      else {
+        if (availability?.target === lock.target) card.append(el('p', availability.text, 'notice'));
+        card.append(el('p', 'An enabled method does not guarantee reachability. These results do not authorize control, establish lock state or verify whether credentials exist.'));
+      }
+    }
     grid.append(card);
   }
   section.append(grid);
@@ -258,6 +282,7 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   }
   reset() {
     this.epoch++;
+    this.availability = null;
     this.data = this.view = this.heading = this.content = this.controls = null;
     this.busy = false;
     this.unsubscribe?.();
@@ -308,6 +333,8 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
         }
         if (data.revision < this.data?.revision) return;
         const previous = this.data;
+        this.snapshotGeneration = Symbol();
+        this.availability = null;
         this.data = data;
         // Routine telemetry must not interrupt typing. Registration changes must.
         if (previous && this.page === 'Members' && previous.revision === data.revision &&
@@ -330,10 +357,12 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
   async send(view, op, fields, confirmation) {
     const current = () => view === this.view && this.ha.connected !== false && this.connection?.connected !== false &&
       this.ha.user.is_admin && canSubmit({connected:!!this.connection, busy:this.busy,
-        editable:op === 'refresh' || this.data.editable, revision:this.data.revision, formRevision:view.revision});
+        editable:op === 'refresh' || op === 'availability' || this.data.editable, revision:this.data.revision, formRevision:view.revision});
     if (!current() || (confirmation && !window.confirm(confirmation)) || !current()) return;
     const epoch = this.epoch;
     const before = this.data;
+    const generation = this.snapshotGeneration;
+    if (op === 'availability') this.availability = null;
     this.busy = true;
     this.render('Working…');
     try {
@@ -346,6 +375,13 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
       }
       const result = await this.ha.callWS(this.message(op, fields));
       if (epoch !== this.epoch) return;
+      if (op === 'availability') {
+        this.busy = false;
+        if (generation !== this.snapshotGeneration || !this.ha.user.is_admin || this.ha.connected === false ||
+            this.connection.connected === false) return this.render('Check discarded. Review the latest data.');
+        this.availability = {target:fields.target, text:availabilityText(result)};
+        return this.render();
+      }
       // Directory revisions do not advance for telemetry or registration updates.
       if (result.revision > this.data.revision ||
           (this.data === before && result.revision === before.revision)) this.data = result;
@@ -411,7 +447,8 @@ class Manager extends (globalThis.HTMLElement ?? class {}) {
         this.send(view, 'edit', {revision:view.revision, change}, warning)));
     } else locks(section, this.page, data, !this.busy && (target => this.send(view, 'refresh', {target})), controls,
       !this.busy && data.editable && ((lock, action, label) => this.send(view, 'command',
-        {target:lock.target, action, revision:view.revision}, `${label} ${lockLabel(data, lock)}?`)));
+        {target:lock.target, action, revision:view.revision}, `${label} ${lockLabel(data, lock)}?`)),
+      !this.busy && (target => this.send(view, 'availability', {target})), this.availability);
     this.content.replaceChildren(section);
     if (focused) {
       const next = controls.get(focused);

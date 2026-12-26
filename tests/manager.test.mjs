@@ -95,6 +95,50 @@ test('navigation, literal labels, zero, missing readings and read-only refresh',
 });
 
 const submit = form => form.onsubmit({preventDefault() {}});
+const monitored = {...snapshot, locks:[{...snapshot.locks[0], can_check_availability:true}]};
+test('availability separates enabled methods, cloud status and no returned users', async () => {
+  const {root, subscriptions, hass} = mount();
+  subscriptions[0].fn(monitored);
+  hass.callWS = async () => ({cloud:'offline', remote:'without_password', users:'empty'});
+  await root.button('Check Tuya availability').onclick();
+  assert.match(root.textContent, /Tuya cloud: offline/);
+  assert.match(root.textContent, /Remote unlocking: enabled without password/);
+  assert.match(root.textContent, /Device user list: empty/);
+  assert.match(root.textContent, /all-in-one Wi-Fi/);
+  assert.equal(root.button('Lock').disabled, true);
+  assert.equal(root.button('Unlock').disabled, true);
+});
+test('availability is manual, minimized and never enables controls', async () => {
+  const {root, subscriptions, calls, hass} = mount();
+  assert.equal(root.button('Check Tuya availability').disabled, true);
+  subscriptions[0].fn(monitored);
+  hass.callWS = async msg => { calls.push(msg); return {remote:'disabled', users:'empty', extra:'discard'}; };
+  assert.deepEqual(calls, []);
+  await root.button('Check Tuya availability').onclick();
+  assert.deepEqual(calls, [{type:'tuya_ble_lock/availability', entry_id:'hub', target:'a'}]);
+  assert.match(root.textContent, /Remote unlocking: disabled/);
+  assert.doesNotMatch(root.textContent, /discard/);
+  assert.equal(root.button('Unlock').disabled, true);
+  root.button('Credentials').onclick();
+  assert.match(root.textContent, /Device user list: empty/);
+  assert.match(root.textContent, /no re-enrollment/i);
+  assert.equal(root.button('Enroll').disabled, true);
+});
+
+for (const loss of ['connection','target']) test(`discard late availability after ${loss} change`, async () => {
+  const {root, subscriptions, hass, events} = mount();
+  subscriptions[0].fn(monitored);
+  let finish;
+  hass.callWS = () => new Promise(resolve => { finish = resolve; });
+  const pending = root.button('Check Tuya availability').onclick();
+  if (loss === 'connection') { events.disconnected(); events.ready(); }
+  else subscriptions[0].fn({...snapshot, locks:[]});
+  subscriptions.at(-1).fn(monitored);
+  finish({remote:'disabled', users:'empty'});
+  await pending;
+  assert.doesNotMatch(root.textContent, /Remote unlocking: disabled/);
+  assert.equal(root.button('Check Tuya availability').disabled, false);
+});
 test('enrollment guidance separates local intent and asks for no secrets', () => {
   const {root, subscriptions, calls} = mount();
   subscriptions[0].fn({...snapshot, members:[{member_id:'m',name:'Jo'}],

@@ -46,6 +46,31 @@ def _header(value) -> bool:
     return isinstance(value, str) and value.isascii() and value.isprintable() and bool(value.strip())
 
 
+def _remote(result):
+    rows = result if isinstance(result, list) else [result]
+    modes = {'remoteUnlockWithPwd': 'with_password', 'remoteUnlockWithoutPwd': 'without_password'}
+    enabled = set()
+    if not rows:
+        raise CloudError('malformed')
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get('open')) is not bool:
+            raise CloudError('malformed')
+        mode = row.get('remote_unlock_type')
+        if not isinstance(mode, str) or mode not in modes or mode in seen:
+            raise CloudError('malformed')
+        seen.add(mode)
+        if row['open']:
+            enabled.add(modes[mode])
+    return 'both' if len(enabled) == 2 else next(iter(enabled), 'disabled')
+
+
+def _users(result):
+    if not isinstance(result, list) or not all(isinstance(row, dict) for row in result):
+        raise CloudError('malformed')
+    return 'nonempty' if result else 'empty'
+
+
 class CloudAPI:
     """Borrow HA's async_get_clientsession(hass, verify_ssl=True) without modifying it."""
 
@@ -59,7 +84,7 @@ class CloudAPI:
         self._token = ''
         self._refresh_at = 0.0
 
-    async def _get(self, path: str, token: str = '') -> dict:
+    async def _get(self, path: str, token: str = '', *, summarize=None) -> dict | str:
         timestamp = str(int(time() * 1000))
         message = f'{self._client_id}{token}{timestamp}GET\n{_EMPTY_HASH}\n\n{path}'
         headers = dict(client_id=self._client_id, t=timestamp, sign_method='HMAC-SHA256',
@@ -109,9 +134,12 @@ class CloudAPI:
                 kind = _ERRORS.get(str(code), 'api') if type(code) in (int, str) else 'malformed'
                 if kind == 'token' and token == self._token:
                     self._token = ''
-            elif (isinstance(body, dict) and body.get('success') is True
-                  and isinstance(body.get('result'), dict)):
-                return body['result']
+            elif isinstance(body, dict) and body.get('success') is True:
+                if summarize:
+                    return summarize(body.get('result'))
+                if isinstance(body.get('result'), dict):
+                    return body['result']
+                kind = 'malformed'
             else:
                 kind = 'malformed'
         # Raise outside the handler so even __context__ omits transport details.
@@ -134,6 +162,15 @@ class CloudAPI:
         if not valid_device_id(device_id):
             raise CloudError('device')
         return await self._get(path, await self._access_token())
+
+    async def availability_read(self, device_id, kind, guard):
+        if not valid_device_id(device_id):
+            raise CloudError('device')
+        suffix, summarize = {'detail': ('', None), 'remote': ('/door-lock/remote-unlocks', _remote),
+                             'users': ('/users', _users)}[kind]
+        token = await self._access_token()
+        guard()  # Token acquisition can outlive the binding or admin session.
+        return await self._get(f'/v1.0/devices/{device_id}{suffix}', token, summarize=summarize)
 
     async def detail(self, device_id: str) -> dict:
         return await self._read(device_id, f'/v1.0/devices/{device_id}')

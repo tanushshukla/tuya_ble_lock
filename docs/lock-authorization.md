@@ -24,6 +24,26 @@ has been established for either product.
   connection and result callbacks. Android app access does not confer a Home
   Assistant authorization on Linux or an independent cloud permission.
 
+## Manual Tuya availability check
+
+An administrator can select **Check Tuya availability** on Locks or Credentials
+for a lock already opted into a valid Developer monitor. This uses the existing
+project and its rate limit. Each check reads fresh device detail to verify the
+binding, then consults the [Smart Door Lock API](https://developer.tuya.com/en/docs/cloud/smart-door-lock?id=K9jgsgd4cgysr)
+using `GET /v1.0/devices/{device_id}/door-lock/remote-unlocks` and
+`GET /v1.0/devices/{device_id}/users`. There is no scheduled check or retry.
+The panel shows only cloud status, remote method status and whether the user
+list was empty or nonempty, or a sanitized error. Code `28841101` indicates
+subscription coverage is missing. User records are discarded.
+
+An enabled method can coexist with an offline cloud report and an empty user
+list. None of these proves reachability, physical state, credential presence
+or absence, or permission to operate the lock. Existing fingerprints need no
+re-enrollment. Bluetooth monitoring cannot establish cloud access or verify
+credential slots. Tuya's [remote operation documentation](https://developer.tuya.com/en/docs/cloud/doorlock-api-remoteopen?id=Kbe2nm6j9hcsj)
+limits remote locking to all-in-one Wi-Fi locks. Neither Bluetooth model has
+a confirmed Lock route.
+
 ## Required evidence for each product and route
 
 Each row requires vendor documentation for the exact operation on that

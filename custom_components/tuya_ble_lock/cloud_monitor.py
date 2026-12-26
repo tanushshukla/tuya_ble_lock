@@ -146,6 +146,7 @@ class CloudMonitor:
         self._suspended = reason if reason in _SUSPEND else None
         self._remove = []
         self._started = self._ready = False
+        self._generation = object()
         self._identity = None
         self._credentials = self._project_stamp(config)
 
@@ -240,6 +241,7 @@ class CloudMonitor:
 
     def _pause(self, status):
         """Retire this generation even if cancellation races a quick reload."""
+        self._generation = object()
         for invalidate in list(self._entry.runtime_data.cloud_flows.values()):
             invalidate(self._binding.mac)
         self._ready = False
@@ -314,6 +316,51 @@ class CloudMonitor:
     async def async_refresh(self) -> None:
         if task := self._begin():
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+    @property
+    def can_check_availability(self):
+        return self._ready and not self._suspended and self._api is not None
+
+    async def async_availability(self, authorize):
+        """One manual check, isolated from monitoring state and scheduling."""
+        generation = self._generation
+
+        def guard():
+            authorize()
+            if (generation is not self._generation or not self.can_check_availability
+                    or not self._valid() or asyncio.current_task().cancelling()):
+                raise ValueError
+
+        guard()
+        results = {'cloud': 'unknown'}
+        for kind in ('detail', 'remote', 'users'):
+            async with self._project.gate:
+                guard()
+                try:
+                    self._project.check()
+                except CloudError:
+                    return {'remote': 'rate_limit', 'users': 'rate_limit', **results}
+                try:
+                    value = await self._api.availability_read(self._binding.device_id, kind, guard)
+                except CloudError as exc:
+                    self._project.limit(exc, self._delay)
+                    guard()
+                    status = exc.kind if exc.kind in ('plan', 'malformed', 'rate_limit') else 'error'
+                    if kind == 'detail' or exc.kind in ('rate_limit', 'token'):
+                        return {'remote': status, 'users': status, **results}
+                    results[kind] = status
+                    continue
+                guard()
+                if kind == 'detail':
+                    if not self._valid(value):
+                        raise ValueError
+                    online = value.get('online')
+                    if type(online) is bool:
+                        results['cloud'] = 'online' if online else 'offline'
+                    del value
+                else:
+                    results[kind] = value
+        return results
 
     async def _read(self, method, *args):
         async with self._project.gate:

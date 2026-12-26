@@ -48,6 +48,8 @@ def _snapshot(hass, connection, manager):
     data = manager.snapshot()
     for lock in data['locks']:
         coordinator = manager.resolve(lock['target'])
+        monitor = manager.data.cloud_monitors.get(coordinator.mac)
+        lock['can_check_availability'] = bool(monitor and monitor.can_check_availability)
         dispatcher = coordinator.dispatcher
         if data['editable'] and _scope(hass, connection, manager, coordinator, dispatcher.binding()):
             for action in ('lock', 'unlock'):
@@ -187,6 +189,20 @@ async def _handle(hass, connection, msg):
         # can outlive that connection while waiting for the directory lock.
         connection.subscriptions[pending] = lambda: None
         started = True
+        if operation == 'availability':
+            target = msg['target']
+            coordinator = manager.resolve(target)
+            monitor = manager.data.cloud_monitors[coordinator.mac]
+
+            def current():
+                authorize()
+                if manager.resolve(target) is not coordinator:
+                    raise ValueError
+
+            result = await monitor.async_availability(current)
+            current()
+            connection.send_result(key, result)
+            return
         if operation in ('confirm', 'command', 'credential_confirm', 'credential_change'):
             result = await _control(hass, connection, manager, msg, authorize)
             connection.send_result(key, result)
@@ -232,6 +248,7 @@ def register(hass):
         ('credential_confirm', credential), ('credential_change', {**credential, 'token': str}),
         ('confirm', control), ('command', {**control, 'token': str}),
         ('snapshot', {}), ('subscribe', {}), ('refresh', {'target': str}),
+        ('availability', {'target': str}),
         ('edit', {'revision': int, 'change': dict}),
     ):
         command = f'{DOMAIN}/{op}'
