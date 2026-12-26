@@ -55,7 +55,14 @@ class DirectoryStore:
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
-            await asyncio.gather(write, return_exceptions=True)
+            # Shield each wait from further cancellations. Collect any write
+            # failure without replacing the caller's original cancellation.
+            settled = asyncio.gather(write, return_exceptions=True)
+            while not settled.done():
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    continue
             raise
         if await self.hass.async_add_executor_job(self._read_disk) != data:
             raise OSError('Directory save failed')

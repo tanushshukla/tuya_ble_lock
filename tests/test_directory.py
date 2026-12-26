@@ -101,6 +101,52 @@ def test_invalid_envelope_version(tmp_path, field, value):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('fail_write', [False, True])
+def test_repeated_cancellation_blocks_reload_until_write_settles(tmp_path, fail_write):
+    async def run():
+        async with installation(tmp_path) as (_, entry, _, _):
+            directory = entry.runtime_data.directory
+            store = directory._store
+            save = store._store.async_save
+            started = asyncio.Event()
+            release = asyncio.Event()
+            order = []
+
+            async def delayed_write(data):
+                started.set()
+                await release.wait()
+                try:
+                    if fail_write:
+                        raise OSError('write failed')
+                    await save(data)
+                finally:
+                    order.append('write')
+
+            load = store.async_load
+
+            async def observe_load():
+                order.append('reload')
+                return await load()
+
+            with (patch.object(store._store, 'async_save', delayed_write),
+                  patch.object(store, 'async_load', observe_load)):
+                edit = asyncio.create_task(directory.async_apply(0, CREATE))
+                await asyncio.wait_for(started.wait(), timeout=5)
+                reload_task = asyncio.create_task(directory.async_load())
+                edit.cancel('first')
+                await asyncio.sleep(0)  # Enter cancellation cleanup.
+                edit.cancel('second')
+                await asyncio.sleep(0)  # Deliver cancellation while the write is blocked.
+                release.set()
+                with pytest.raises(asyncio.CancelledError) as cancelled:
+                    await edit
+                await reload_task
+            assert order == ['write', 'reload']
+            assert cancelled.value.args == ('first',)
+            assert directory.snapshot()['revision'] == (0 if fail_write else 1)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('cancel', [False, True])
 def test_uncertain_save_requires_reload(tmp_path, cancel):
     async def run():
