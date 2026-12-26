@@ -1,15 +1,14 @@
 # ICCSSI B208APRO support
 
 **Experimental monitoring only: passive BLE and optional EU cloud reports.** Product `0w6ulw3t`, category
-`jtmspro` (Residential lock pro). The beta connected and subscribed to GATT
-notifications, then disconnected before a device information reply. No verified
-session, live report, physical state or control result was observed.
+`jtmspro` (Residential lock pro). In the 0.4.0b2 pilot one registered lock
+authenticated over BLE repeatedly, including after a hub reload. Local reports
+can conflict with older cloud history. Physical state is unknown.
 
 Tested offline with Home Assistant Core **2026.12.3**, Python 3.14.11,
 `tuya-device-sharing-sdk` 0.2.15 and `tuya-device-handlers` 2026.12.2.
-Synthetic fixtures exercise selection and policy. No live account, diagnostics,
-device or command probes were used. No model-specific manufacturer protocol or
-authorized live permission evidence was available for this review.
+Synthetic fixtures exercise selection and policy. The separate hardware pilot
+covered key import and authentication only. No Lock or Unlock command was sent.
 
 ## Selection and persistence
 
@@ -190,7 +189,7 @@ check coverage and timestamps before relying on any retained report.
 
 ## Bound BLE reconnect
 
-### Experimental Security V2 reconnect (tested offline only)
+### Experimental Security V2 reconnect
 
 The pilot lock advertised a bound FD50 v4 identity with Security V2 enabled.
 The [TuyaOS frame control implementation](https://github.com/electron-01/TLSR8250/blob/8af57b976243995ae1bbdf58f77c8766e9c659a4/software/TuyaOS/components/tal_ble_protocol/src/tuya_ble_main.c#L736-L775)
@@ -210,9 +209,28 @@ device-detail response lacked a nonempty `sec_key`, `secKey`, `security_key` or
 `securityKey` field. The separate read-only diagnostic verified the device ID,
 UUID, product, category and local key matched before reporting absence. This
 finding applies to the tested account and device. It does not establish what
-other Tuya clients can access. No authenticated hardware result or control
-permission has been established. Repeating the same refresh cannot supply
+other Tuya clients can access. Repeating the same refresh cannot supply
 the missing credential.
+
+The optional Smart Life import verified the account and device, then persisted
+one pair. The hub authenticated using existing Bluetooth hardware. Reloading
+the hub produced a new authenticated contact without signing in again. The
+original registration checksum and entity IDs were unchanged, and cloud
+monitoring resumed. The pilot did not restart Core after import.
+
+The monitor normally closes an idle connection after 60 seconds. Use **Refresh
+status** to request a new listening window. A new contact can come from the
+handshake alone. A local report can lack an event timestamp; check the raw
+report separately from dated cloud history. No control authority follows from
+successful authentication.
+
+During a supervised fingerprint test with phone Bluetooth off, the operator
+confirmed outside handle engagement and automatic disengagement. While BLE
+was authenticated, a local motor report conflicted with older cloud data and
+the monitor withdrew the historical value. A second local contact followed
+about six seconds later. The combined history did not identify the second
+field, so it cannot verify both motor directions. No cloud sync occurred
+between the two contacts. A separate battery conflict also yielded unknown.
 
 ### Classic exchange
 
