@@ -329,6 +329,28 @@ test('conflict requires a new snapshot and hub reload invalidates old forms', as
   assert.equal(calls.length, 1);
 });
 
+test('only B208APRO interprets reconciled reports and individual motor receipts', () => {
+  for (const model of ['B208APRO', 'H01']) {
+    const {root, subscriptions} = mount();
+    const received_at = '2026-12-01T12:00:00Z';
+    const report = {value:1, source:'ble', received_at};
+    const lock = {...snapshot.locks[0], model, readings:{motor_report:report}};
+    const activity = [{...report,kind:'motor',target:'a'},
+      {kind:'motor',target:'a',source:'developer',value:'locked',observed_at:received_at}];
+    subscriptions[0].fn({...snapshot,locks:[lock],activity});
+    assert.match(root.textContent,/Raw motor · 1/);
+    assert.ok(root.textContent.includes(`Bluetooth · Observed unknown · Received ${new Date(received_at).toLocaleString()}`));
+    assert.match(root.textContent,/Handle engagement · Unknown/);
+    assert.equal(root.textContent.includes('Last reported outside handle · Engaged'), model === 'B208APRO');
+    subscriptions[0].fn({...snapshot,locks:[{...lock,readings:{motor_report:null}}],activity});
+    assert.doesNotMatch(root.textContent,/· Engaged|· Disengaged/);
+    root.button('Activity').onclick();
+    assert.deepEqual(root.all('strong').map(e => e.textContent), model === 'B208APRO'
+      ? ['1 · Outside handle engaged', '0 · Outside handle disengaged'] : ['1','0']);
+    assert.doesNotMatch(root.textContent,/\blocked\b|\bunlocked\b|manual/i);
+  }
+});
+
 test('activity separates raw historical reports from outcomes without attribution', () => {
   const {root, subscriptions} = mount();
   subscriptions[0].fn({...snapshot, members:[{member_id:'b',name:'Someone'}], activity:[

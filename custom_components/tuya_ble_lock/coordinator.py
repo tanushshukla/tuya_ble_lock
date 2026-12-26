@@ -7,6 +7,7 @@ import logging
 import random
 import struct
 import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -84,6 +85,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self.dispatcher = Dispatcher(self)
             # No verified lifetime or decoder for physical B208APRO state.
             self.evidence = Evidence(mac)
+            self.motor_receipts: deque[tuple[int, datetime]] = deque(maxlen=20)
             self.state.update(dict.fromkeys(REPORT_TIMES.values()))
             diagnostics = {
                 **dict.fromkeys(CURRENT_FIELDS),
@@ -226,6 +228,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 if key and isinstance(raw, bytes):
                     value = parse_dp_value(raw, key)
                     if value is not None:
+                        if key == 'motor_report':
+                            self.motor_receipts.append((value, received))
                         latest[key] = value
             changed = False
             for key, value in latest.items():
@@ -352,6 +356,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     async def async_shutdown(self) -> None:
         """Drain in-flight work before the final disconnect, once per entry."""
         self._stopping = True
+        if self._monitor:
+            self.motor_receipts.clear()
         self._persistent_connection = False
         if self._idle_timer is not None:
             self._idle_timer.cancel()

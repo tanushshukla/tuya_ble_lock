@@ -101,6 +101,7 @@ class Management:
             raise ValueError('Unknown registration')
         mac, coordinator, identity = self._bindings[target]
         if identity != self._identity(mac, coordinator):
+            coordinator.motor_receipts.clear()
             self.directory.invalidate(target)
             del self._bindings[target]
             raise ValueError('Changed registration')
@@ -116,7 +117,7 @@ class Management:
                 coordinator = self.resolve(target)
             except ValueError:
                 continue
-            model = 'H01' if coordinator.profile['product_id'] == H01 else 'B208APRO'
+            model = {'0w6ulw3t': 'B208APRO', H01: 'H01'}[coordinator.profile['product_id']]
             monitor = self.data.cloud_monitors.get(coordinator.mac)
             reports = monitor.private_reports() if monitor else None
             state = coordinator.state
@@ -141,7 +142,10 @@ class Management:
                               failure_stage=stage if stage in _FAILURES else None,
                               coverage=coverage if coverage in ('partial', 'complete') else 'unavailable',
                               readings=readings, actions=actions))
-            activity.extend(_activity(target, reports, state.get('command_outcome')))
+            activity.extend({'target': target, 'kind': 'motor', 'value': value, 'source': 'ble',
+                             'observed_at': None, 'received_at': received.isoformat()}
+                            for value, received in coordinator.motor_receipts)
+            activity.extend(_activity(target, reports, outcome))
         live = {lock['target'] for lock in locks}
         for assignment in result['assignments']:
             assignment['orphaned'] = assignment['target'] not in live

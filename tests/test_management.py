@@ -488,11 +488,44 @@ async def test_uncertain_device_write(tmp_path):
     await hass.async_stop(force=True)
 
 
+@pytest.mark.parametrize('product', ['0w6ulw3t', 'wzgi63aj'])
+@offline
+async def test_direct_motor_receipts(tmp_path, product):
+    async with installation(tmp_path, record=dict(BETA, product_id=product)) as (hass, entry, *_):
+        manager = entry.runtime_data.management
+        target = manager.snapshot()['locks'][0]['target']
+        c = manager.resolve(target)
+        on, off = {'id': 47, 'raw': b'\x01'}, {'id': 47, 'raw': b'\x00'}
+        c._process_dp_reports([off])
+        with patch.object(type(c._session), 'authenticated', True):
+            c._process_dp_reports([on, {'id': 8, 'raw': b'\x01'}, {'id': 47, 'raw': b'\x02'}, off])
+            snapshot = manager.snapshot()
+            lock = snapshot['locks'][0]
+            report = lock['readings']['motor_report']
+            assert report['value'] == 0 and lock['handle'] is lock['door'] is None
+            assert snapshot['activity'] == [
+                {'target': target, 'kind': 'motor', 'value': value, 'source': 'ble',
+                 'observed_at': None, 'received_at': report['received_at']} for value in (1, 0)]
+            c._process_dp_reports([on] * 21 + [off])
+            assert [row['value'] for row in manager.snapshot()['activity']] == [1] * 19 + [0]
+            now = datetime.now(UTC)
+            c.evidence.accept(Observation(MAC, 'developer', 'motor_report', 1,
+                                          datetime.fromisoformat(report['received_at']), now))
+            assert manager.snapshot()['locks'][0]['readings']['motor_report'] is None
+            assert len(manager.snapshot()['activity']) == 20
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert not c.motor_receipts and not entry.runtime_data.management.snapshot()['activity']
+
+
 @offline
 async def test_replacement_target(tmp_path):
     async with installation(tmp_path) as (hass, entry, *_):
         data = entry.runtime_data
         target = data.management.snapshot()['locks'][0]['target']
+        c = data.management.resolve(target)
+        with patch.object(type(c._session), 'authenticated', True):
+            c._process_dp_reports([{'id': 47, 'raw': b'\x01'}])
+        assert data.management.snapshot()['activity']
         record = data.device_store.devices[MAC]
         record['uuid'] = 'x' * 16
         conn = await connection(hass)
@@ -502,6 +535,7 @@ async def test_replacement_target(tmp_path):
             assert refresh.await_count == 0
         assert not conn.sent[-1]['success']
         conn.async_handle_close()
+        assert not c.motor_receipts and not data.management.snapshot()['activity']
         record.update(BETA)
         with pytest.raises(ValueError):
             data.management.resolve(target)
@@ -536,7 +570,7 @@ async def test_durable_registration(tmp_path, change):
         await directory.async_load()
         coordinator = NS(mac=MAC, device_data=devices.devices[MAC], device_name='Test',
                          profile=dict(monitor_only=True, product_id=BETA['product_id']),
-                         state={}, evidence=Evidence(MAC), _stopping=False)
+                         state={}, evidence=Evidence(MAC), motor_receipts=[], _stopping=False)
         entry.runtime_data = NS(directory=directory, device_store=devices, coordinators={MAC: coordinator},
                                 cloud_monitors={})
         manager = Management(entry)

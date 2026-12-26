@@ -95,6 +95,22 @@ explicitly. A hub reload briefly interrupts all its locks.
 
 ## Bluetooth reports and persistent listening
 
+In **Lock manager → Locks**, the last reported outside handle indication uses
+the reconciled DP47 reading for product `0w6ulw3t`. Smart Life Unlock and Lock
+on two B208APRO devices and the earlier supervised fingerprint cycle support
+1 for engagement and 0 for disengagement. If readings conflict and no report
+can be selected, the panel omits the indication. Current handle engagement
+remains independent. There is no inference about manual operation, door
+position or current security. H01 displays only the raw value.
+
+**Activity** shows up to 20 direct Bluetooth motor reports per registration,
+oldest receipt first, followed by any Developer history. Several values can
+share one callback receipt time. Observed time is unknown for these Bluetooth
+reports. The panel keeps this list in memory until replacement or unload and
+does not rebuild it from stored history. Developer coverage applies only to
+cloud rows. See [manual availability checks](lock-authorization.md#manual-tuya-availability-check)
+for the separate opt-in requirements and limits.
+
 The 0.4.0b3 pilot adds four diagnostics per lock. The motor report shows the
 last raw Bluetooth value (0 for outside handle disengagement, 1 for engagement
 on the tested product). Battery shows the last Bluetooth percentage. Each has

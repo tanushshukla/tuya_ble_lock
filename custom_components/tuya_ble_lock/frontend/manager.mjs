@@ -169,6 +169,11 @@ function deviceActions(card, lock, actions, command) {
   }
   card.append(row, el('small', [...reasons].join(' · ')));
 }
+function reportedHandle(lock, value) {
+  if (lock.model !== 'B208APRO') return null;
+  return value === 1 ? 'Engaged' : value === 0 ? 'Disengaged' : null;
+}
+
 function activity(card, lock, data) {
   card.append(el('p', `Developer history coverage: ${lock.coverage}`));
   for (const [kind, title] of Object.entries({motor:'Motor reports', access:'Access & alarms', command:'Last command outcome'})) {
@@ -176,7 +181,12 @@ function activity(card, lock, data) {
     const rows = data.activity.filter(row => row.target === lock.target && row.kind === kind);
     if (!rows.length) card.append(el('small', 'No retained reports'));
     for (const row of rows) {
-      const value = kind === 'motor' ? ({locked:0, unlocked:1}[row.value] ?? 'unknown') : row.value;
+      let value = row.value;
+      if (kind === 'motor') {
+        if (row.source === 'developer') value = value === 'locked' ? 0 : value === 'unlocked' ? 1 : 'unknown';
+        const indication = reportedHandle(lock, value);
+        if (indication) value = `${value} · Outside handle ${indication.toLowerCase()}`;
+      }
       card.append(group('', el('strong', String(value)), provenance(row)));
     }
   }
@@ -217,9 +227,12 @@ function locks(section, page, data, refresh, controls, command, check, availabil
         const update = button('Refresh', refresh && lock.actions.refresh?.supported ? () => refresh(lock.target) : null, 'primary');
         update.setAttribute('aria-label', `Refresh · ${lockLabel(data, lock)}`);
         controls.set(`refresh:${lock.target}`, update);
-        card.append(reading('Battery', lock.readings.battery_percent, '%'), reading('Raw motor', lock.readings.motor_report), update);
+        const motor = reading('Raw motor', lock.readings.motor_report);
+        const indication = reportedHandle(lock, lock.readings.motor_report?.value);
+        if (indication) motor.append(el('h4', `Last reported outside handle · ${indication}`));
+        card.append(reading('Battery', lock.readings.battery_percent, '%'), motor, update);
         if (!lock.actions.refresh?.supported) card.append(el('small', lock.actions.refresh?.reason ?? 'Refresh unavailable'));
-        card.append(el('p', `Handle engagement · ${lock.handle === true ? 'Engaged' : lock.handle === false ? 'Disengaged' : 'Unknown'}`),
+        card.append(el('p', `Current: Handle engagement · ${lock.handle === true ? 'Engaged' : lock.handle === false ? 'Disengaged' : 'Unknown'}`),
           el('p', `Door position · ${lock.door === 'open' ? 'Open' : lock.door === 'closed' ? 'Closed' : 'Unknown'}`),
           el('p', `Last command outcome · ${lock.outcome ?? 'None'}`));
         deviceActions(card, lock, {lock:'Lock', unlock:'Unlock'}, command);
