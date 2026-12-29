@@ -8,7 +8,6 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .entity import SettingEntity, TuyaBLELockEntity, setting_entities
 from .models import TuyaBLELockData
-from .settings import BLOCKED
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -33,8 +32,7 @@ class SettingSelect(SettingEntity, SelectEntity):
 
     @property
     def options(self) -> list[str]:
-        """A blocked value is listed only while the lock already uses it."""
-        return [o for o in self.setting.options if o not in BLOCKED or o == self.value]
+        return list(self.setting.options)
 
     @property
     def current_option(self) -> str | None:

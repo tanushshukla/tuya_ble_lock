@@ -11,7 +11,8 @@ both models. "Built" means covered by simulated-lock tests only.
   - [ ] B208APRO: DP32 `reverse_lock` changed together with DP33 in Smart Life. Check that writing DP33 alone is enough.
   - [ ] Check whether Lock ends passage mode or only locks until the next unlock.
 - [ ] **Auto-lock delay**, DP36 `auto_lock_time`. B208APRO 5–20 s, H01 1–1800 s.
-- [ ] **Keypad sound**, DP31 `beep_volume`: low, normal, high.
+- [ ] **Keypad sound**, DP31 `beep_volume`: mute, low, normal, high. Low and high confirmed on one B208APRO.
+  - [ ] Mute: check that Lock (DP46) still moves the bolt. On another Tuya lock it did not. A muted B208APRO opened and relocked; H01 is unchecked.
 - [ ] **Voice language**, DP28 `language`. B208APRO only.
 - [ ] **Unlock method** (single or two credentials), DP34 `unlock_switch`. B208APRO only, shown but not changeable.
 
@@ -35,6 +36,5 @@ The payload formats are not verified for these models.
 
 ## Not planned
 
-- **Mute**: on another Tuya Bluetooth lock it also stopped the motor. Shown when the lock is already muted, never sent.
 - **Door open or closed**: B208APRO has no sensor. H01 lists DP40 `closed_opened`, but both locks report `unknown`.
 - **Smart Scenes**: use Home Assistant automations.

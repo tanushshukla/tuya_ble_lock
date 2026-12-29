@@ -79,7 +79,7 @@ def test_products_offer_only_their_own_settings(tmp_path):
 
 
 @pytest.mark.parametrize('key, value', [
-    ('volume', 'mute'), ('volume', 'loud'), ('auto_lock_time', 4), ('auto_lock_time', 21),
+    ('volume', 'loud'), ('auto_lock_time', 4), ('auto_lock_time', 21),
     ('auto_lock_time', True), ('passage_mode', 1), ('unlock_mode', 'combination')])
 def test_unsafe_or_unknown_values_are_never_encoded(key, value):
     with pytest.raises(ValueError):
@@ -128,19 +128,28 @@ def test_motor_report_does_not_confirm_a_setting(tmp_path):
     asyncio.run(run())
 
 
-def test_mute_is_shown_but_not_offered(tmp_path):
+@pytest.mark.parametrize('product', PRODUCTS.values(), ids=PRODUCTS)
+def test_every_volume_can_be_chosen_including_mute(tmp_path, product):
+    async def run():
+        async with home(tmp_path, product=product) as h:
+            levels = ['mute', 'low', 'normal', 'high']
+            assert h.hass.states.get(entity(h, 'select', 'volume')).attributes['options'] == levels
+            for level in ('mute', 'low', 'mute'):
+                assert await use(h, 'select', 'select_option', 'volume', option=level) == level
+            assert h.lock.commands == [(31, b'\0'), (31, b'\x01'), (31, b'\0')]
+            with pytest.raises(ServiceValidationError):
+                await use(h, 'select', 'select_option', 'volume', option='loud')
+    asyncio.run(run())
+
+
+def test_unconfirmed_mute_is_not_shown(tmp_path):
     async def run():
         async with home(tmp_path) as h:
-            volume = entity(h, 'select', 'volume')
-            assert 'mute' not in h.hass.states.get(volume).attributes['options']
-            with pytest.raises(ServiceValidationError):
+            h.lock.echo = False
+            with pytest.raises(HomeAssistantError, match='did not confirm'):
                 await use(h, 'select', 'select_option', 'volume', option='mute')
-            assert await h.c._session.async_connect()
-            h.c._process_dp_reports([{'id': 31, 'raw': b'\0'}])
-            assert h.hass.states.get(volume).state == 'mute'
-            with pytest.raises(HomeAssistantError, match='Mute'):
-                await use(h, 'select', 'select_option', 'volume', option='mute')
-            assert h.lock.commands == []
+            assert h.hass.states.get(entity(h, 'select', 'volume')).state != 'mute'
+            assert h.lock.commands == [(31, b'\0')]
     asyncio.run(run())
 
 

@@ -6,12 +6,22 @@ These entities appear once the lock's Bluetooth keys are imported.
 | --- | --- | --- |
 | Passage mode (switch) | Yes | Yes |
 | Auto-lock delay (number) | 5–20 s | 1–1800 s |
-| Keypad sound (select) | Low, normal, high | Low, normal, high |
+| Keypad sound (select) | Mute, low, normal, high | Mute, low, normal, high |
 | Voice language (select) | Yes | No |
 | Unlock method (sensor, read-only) | Yes | No |
 
-They have been tested against a simulated lock only. See the [TODO](../TODO.md)
-for what still needs a real door.
+Changing the keypad sound between low and high was confirmed by one real
+B208APRO. The rest has been tested against a simulated lock only. See the
+[TODO](../TODO.md) for what still needs a real door.
+
+## Mute
+
+On another Tuya lock model, muting also stopped the motor from answering the
+Lock command used here. A B208APRO that was already muted still opened and
+relocked, so this does not seem to affect that model. H01 has not been checked.
+
+After muting a lock, press Lock with the door open and check that the bolt
+moves. If it does not, choose another volume.
 
 ## Passage mode
 

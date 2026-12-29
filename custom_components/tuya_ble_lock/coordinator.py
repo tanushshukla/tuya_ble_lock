@@ -20,7 +20,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .device_profiles import parse_dp_value
 from .dispatch import Dispatcher
 from .observations import CURRENT_FIELDS, REPORT_TIMES, Evidence, Observation
-from .settings import BLOCKED, Change, load_settings
+from .settings import Change, load_settings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -309,9 +309,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         try:
             change = Change(setting.dp, setting.kind, setting.encode(value))
         except ValueError:
-            raise HomeAssistantError(
-                'Mute is not sent because it can stop the motor of some Tuya locks' if value in BLOCKED
-                else 'This lock does not support that value') from None
+            raise HomeAssistantError('This lock does not support that value') from None
         # The confirming report updates the entity. Nothing is shown on trust.
         await self._async_request_control('set', change)
 

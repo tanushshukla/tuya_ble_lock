@@ -5,9 +5,6 @@ import struct
 
 BOOL, VALUE, ENUM = 1, 2, 4
 
-# On another Tuya Bluetooth lock, muting also stopped the motor. Show it, never send it.
-BLOCKED = ('mute',)
-
 
 @dataclass(frozen=True)
 class Setting:
@@ -23,7 +20,7 @@ class Setting:
 
     def encode(self, value) -> bytes:
         """Raise ValueError for anything this product does not list."""
-        if not self.writable or value in BLOCKED or not self._valid(value):
+        if not self.writable or not self._valid(value):
             raise ValueError(self.key)
         if self.kind == BOOL:
             return bytes([value is not self.inverted])
